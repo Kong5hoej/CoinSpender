@@ -1,0 +1,11 @@
+{
+  "name": "CoinSpender",
+  "short_name": "CoinSpender",
+  "description": "Track spending and split shared costs.",
+  "lang": "en",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#0b7a53",
+  "icons": [{ "src": "icon.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }]
+}

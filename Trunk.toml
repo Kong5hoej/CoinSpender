@@ -1,0 +1,3 @@
+[build]
+# Relative URLs, so the same build works at any path (e.g. https://<user>.github.io/CoinSpender/).
+public_url = "./"
