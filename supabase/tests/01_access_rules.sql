@@ -1,5 +1,5 @@
 -- Access-rule tests. Run on a throwaway Postgres, in this order:
---   00_local_auth_stub.sql, ../schema.sql, this file.
+--   00_local_auth_stub.sql, ../schema.sql, ../schema_2_monthly_payments.sql, this file.
 -- Any failed check raises an error; reaching the last line means everything passed.
 
 insert into auth.users values
@@ -90,10 +90,33 @@ do $$ declare info json; begin
   assert (select count(*) from members) = 3, 'a member can add a person without an account';
 end $$;
 
+-- Monthly payments: Ben adds rent that started on 31 January 2024. Every month since is recorded
+-- exactly once, and a shorter month uses its last day.
+insert into recurring (group_id, title, ore, category, day, next_due, paid_by, split)
+  select (select id from ids where key = 'flat'), 'Rent', 800000, 'Housing', 31, '2024-01-31',
+         (select id from ids where key = 'anna'), array[(select id from ids where key = 'anna'), (select id from ids where key = 'ben')];
+select post_recurring();
+do $$ declare n bigint; begin
+  n := (select count(*) from expenses where title = 'Rent');
+  assert (select count(*) from expenses where title = 'Rent' and date in ('2024-01-31', '2024-02-29', '2024-03-31', '2024-04-30')) = 4,
+    'a short month uses its last day and the day does not drift afterwards';
+  assert (select max(date) from expenses where title = 'Rent') <= current_date, 'nothing is recorded ahead of time';
+  assert (select next_due from recurring) > current_date and (select next_due from recurring) <= current_date + 31,
+    'the next payment is within a month';
+  perform post_recurring();
+  assert (select count(*) from expenses where title = 'Rent') = n, 'running it again records nothing twice';
+end $$;
+
 -- Ben replaces the link. Carl holds the old one: it is dead. The new one works.
 insert into ids select 'new_code', new_invite_code((select id from ids where key = 'flat'));
 select pg_temp.act_as('carl');
 do $$ begin
+  assert (select count(*) from recurring) = 0, 'outsider sees no monthly payments';
+  assert pg_temp.refused(format($q$insert into recurring (group_id, title, ore, category, day, next_due, paid_by, split)
+    values (%L, 'x', 1, 'Other', 1, current_date, %L, array[%L::uuid])$q$,
+    (select id from ids where key = 'flat'), (select id from ids where key = 'anna'), (select id from ids where key = 'anna'))),
+    'outsider cannot add monthly payments';
+  assert pg_temp.refused('delete from recurring'), 'outsider cannot stop monthly payments';
   assert pg_temp.refused(format('select join_group(%L, null, %L)', (select id from ids where key = 'code'), 'Carl')), 'the replaced link is dead';
   assert (select count(*) from groups) = 0, 'Carl is still outside';
   assert pg_temp.refused(format('select join_group(%L, null, %L)', (select id from ids where key = 'new_code'), 'Anna')),
@@ -123,6 +146,7 @@ end $$;
 reset role;
 do $$ begin
   assert (select count(*) from expenses) = 0 and (select count(*) from members) = 1, 'deleting a group removes its people and expenses';
+  assert (select count(*) from recurring) = 0, 'deleting a group removes its monthly payments';
 end $$;
 
 select 'ALL ACCESS-RULE TESTS PASSED' as result;

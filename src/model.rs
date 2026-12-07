@@ -24,6 +24,14 @@ impl Kind {
             Kind::Occasion => "Occasion",
         }
     }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Kind::Personal => "👤",
+            Kind::Household => "🏡",
+            Kind::Occasion => "🎉",
+        }
+    }
 }
 
 /// A person in a group. `user_id` is set once they have joined with their own account.
@@ -52,6 +60,21 @@ pub struct Expense {
     pub created_at: String,
 }
 
+/// A payment that comes every month (rent, a subscription). post_recurring() in
+/// supabase/schema_2_monthly_payments.sql records it as an expense each time it falls due.
+#[derive(Clone, Deserialize)]
+pub struct Recurring {
+    pub id: String,
+    pub title: String,
+    pub ore: i64,
+    pub category: String,
+    /// Day of the month it is paid.
+    pub day: u8,
+    /// yyyy-mm-dd of the next payment that is not recorded yet.
+    pub next_due: String,
+    pub split: Vec<String>,
+}
+
 #[derive(Clone, Default, Deserialize)]
 pub struct Group {
     pub id: String,
@@ -62,10 +85,69 @@ pub struct Group {
     pub created_by: String,
     pub members: Vec<Member>,
     pub expenses: Vec<Expense>,
+    pub recurring: Vec<Recurring>,
 }
 
 pub fn name_of(members: &[Member], id: &str) -> String {
     members.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_default()
+}
+
+pub fn icon(category: &str) -> &'static str {
+    match category {
+        "Groceries" => "🛒",
+        "Dining" => "🍽️",
+        "Transport" => "🚌",
+        "Housing" => "🏠",
+        "Utilities" => "💡",
+        "Entertainment" => "🎬",
+        "Shopping" => "🛍️",
+        "Health" => "💊",
+        "Travel" => "✈️",
+        "Settlement" => "🤝",
+        _ => "📦",
+    }
+}
+
+const MONTHS: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+];
+
+/// "2026-12" (or a full date) -> "December".
+pub fn month_name(date: &str) -> &'static str {
+    let month = date.get(5..7).and_then(|m| m.parse::<usize>().ok()).unwrap_or(0);
+    MONTHS.get(month.wrapping_sub(1)).copied().unwrap_or("")
+}
+
+/// "2026-12-07" -> "7 Dec".
+pub fn short_date(date: &str) -> String {
+    let day = date.get(8..10).unwrap_or("").trim_start_matches('0');
+    format!("{day} {}", month_name(date).get(..3).unwrap_or(""))
+}
+
+/// "2026-12" moved by a number of months: -1 gives "2026-11".
+pub fn shift_month(month: &str, by: i32) -> String {
+    let part = |range: std::ops::Range<usize>| month.get(range).and_then(|n| n.parse::<i32>().ok()).unwrap_or(1);
+    let n = part(0..4) * 12 + part(5..7) - 1 + by;
+    format!("{:04}-{:02}", n.div_euclid(12), n.rem_euclid(12) + 1)
+}
+
+/// One person's part of an amount split equally between `split`: nothing if they are not in it.
+pub fn share_of(ore: i64, split: &[String], member: &str) -> i64 {
+    split.iter().position(|m| m == member).map_or(0, |i| shares(ore, split.len())[i])
+}
+
+/// Sums (category, øre) pairs per category, biggest first.
+pub fn by_category<'a>(items: impl Iterator<Item = (&'a str, i64)>) -> Vec<(String, i64)> {
+    let mut sums: Vec<(String, i64)> = vec![];
+    for (category, ore) in items.filter(|(_, ore)| *ore != 0) {
+        match sums.iter_mut().find(|(c, _)| c == category) {
+            Some((_, sum)) => *sum += ore,
+            None => sums.push((category.to_string(), ore)),
+        }
+    }
+    sums.sort_by_key(|(_, sum)| -*sum);
+    sums
 }
 
 /// "123", "123,45", "123.45", "1.234,56" -> øre.
@@ -163,9 +245,14 @@ mod tests {
         let json = r#"[{"id":"g1","name":"Our flat","kind":"household","invite_code":"c1","created_by":"u1","created_at":"2026-11-30T10:00:00+00:00",
             "members":[{"id":"m1","seq":1,"group_id":"g1","name":"Anna","user_id":"u1"},{"id":"m2","seq":2,"group_id":"g1","name":"Ben","user_id":null}],
             "expenses":[{"id":"e1","group_id":"g1","title":"Netto","ore":30000,"category":"Groceries","date":"2026-11-30",
-                "paid_by":"m1","split":["m1","m2"],"settlement":false,"created_at":"2026-11-30T10:05:00+00:00"}]}]"#;
+                "paid_by":"m1","split":["m1","m2"],"settlement":false,"created_at":"2026-11-30T10:05:00+00:00"}],
+            "recurring":[{"id":"r1","group_id":"g1","title":"Rent","ore":800001,"category":"Housing","day":1,"next_due":"2027-01-01",
+                "paid_by":"m1","split":["m1","m2"],"created_at":"2026-11-30T10:05:00+00:00"}]}]"#;
         let groups: Vec<Group> = serde_json::from_str(json).unwrap();
         let g = &groups[0];
+        let rent = &g.recurring[0];
+        assert_eq!((share_of(rent.ore, &rent.split, "m1"), share_of(rent.ore, &rent.split, "m2")), (400001, 400000));
+        assert_eq!(share_of(rent.ore, &rent.split, "someone else"), 0);
         assert!(g.kind == Kind::Household && g.members[1].user_id.is_none());
         let ids: Vec<String> = g.members.iter().map(|m| m.id.clone()).collect();
         assert_eq!(balances(&ids, g.expenses.iter()), vec![15000, -15000]);
@@ -191,6 +278,18 @@ mod tests {
         assert_eq!(fmt_kr(123456), "1.234,56 kr");
         assert_eq!(fmt_kr(-5), "-0,05 kr");
         assert_eq!(parse_ore(&fmt_amount(123456789)), Some(123456789));
+    }
+
+    #[test]
+    fn months_and_categories() {
+        assert_eq!(shift_month("2026-12", -1), "2026-11");
+        assert_eq!(shift_month("2026-01", -1), "2025-12");
+        assert_eq!(shift_month("2026-12", 1), "2027-01");
+        assert_eq!(shift_month("2026-03", -5), "2025-10");
+        assert_eq!((month_name("2026-12"), month_name("2026-01-31"), month_name("junk")), ("December", "January", ""));
+        assert_eq!(short_date("2026-12-07"), "7 Dec");
+        let sums = by_category([("Dining", 100), ("Groceries", 250), ("Dining", 200), ("Travel", 0)].into_iter());
+        assert_eq!(sums, vec![("Dining".to_string(), 300), ("Groceries".to_string(), 250)]);
     }
 
     #[test]

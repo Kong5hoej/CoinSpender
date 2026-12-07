@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- A "C" with a Danish holed coin leaving through its opening. icon.png is this drawing with square corners. -->
+  <defs>
+    <linearGradient id="green" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1a6b52"/>
+      <stop offset="1" stop-color="#0a2e23"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffdd85"/>
+      <stop offset="1" stop-color="#f0a92a"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#green)"/>
+  <path d="M344 157.6a132 132 0 1 0 0 196.8" fill="none" stroke="url(#gold)" stroke-width="54" stroke-linecap="round"/>
+  <circle cx="366" cy="256" r="31" fill="none" stroke="url(#gold)" stroke-width="26"/>
+</svg>
