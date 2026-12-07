@@ -91,6 +91,15 @@ export async function lookup(code) {
 
 let db; // Promise of the Supabase client, set by connect().
 
+// What came after "#" when the page opened. The link in a password-reset email leads back here
+// with "type=recovery" in it, or with "error_description" if the link is used up or too old.
+// Read at once, because Supabase empties it when it has signed the person in.
+const arrived = new URLSearchParams(location.hash.slice(1));
+
+export function recovering() {
+  return arrived.get("type") === "recovery";
+}
+
 export function connect(url, key) {
   db = import(SUPABASE).then(({ createClient }) => createClient(url, key));
 }
@@ -108,7 +117,23 @@ const who = (session) =>
 export async function session() {
   const { data, error } = await (await db).auth.getSession();
   if (error) throw new Error(error.message);
+  if (!data.session && arrived.get("error_description")) {
+    throw new Error(`${arrived.get("error_description")}. Ask for a new password email and use its link once.`);
+  }
   return who(data.session);
+}
+
+/** Emails a link that signs the person in so they can pick a new password. Sent by Supabase. */
+export async function reset_password(email) {
+  const redirectTo = location.origin + location.pathname;
+  return unwrap(await (await db).auth.resetPasswordForEmail(email, { redirectTo }));
+}
+
+/** Changes the signed-in person's password. */
+export async function set_password(password) {
+  const { error } = await (await db).auth.updateUser({ password });
+  if (error) throw new Error(error.message);
+  return "null";
 }
 
 /** Signs in; with a name, creates the account instead. Returns the user like session(). */
@@ -137,7 +162,7 @@ export async function load() {
   // The !..._fkey part names the exact link to follow, since expenses point at both groups and members.
   const query = client
     .from("groups")
-    .select("*, members!members_group_id_fkey(*), expenses!expenses_group_id_fkey(*), recurring!recurring_group_id_fkey(*)");
+    .select("*, members!members_group_id_fkey(*), expenses!expenses_group_id_fkey(*), recurring!recurring_group_id_fkey(*), budgets!budgets_group_id_fkey(*)");
   return unwrap(await query.order("created_at").order("seq", { referencedTable: "members" }));
 }
 
@@ -149,10 +174,24 @@ export async function insert(table, row) {
   return unwrap(await (await db).from(table).insert(JSON.parse(row)));
 }
 
+export async function update(table, id, row) {
+  return unwrap(await (await db).from(table).update(JSON.parse(row)).eq("id", id));
+}
+
 export async function remove(table, id) {
   return unwrap(await (await db).from(table).delete().eq("id", id));
 }
 
 export function copy(text) {
   return navigator.clipboard.writeText(text);
+}
+
+/** Hands the text to the browser as a file to save. */
+export function download(name, text) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([text], { type: "text/csv;charset=utf-8" }));
+  link.download = name;
+  link.click();
+  // Not revoked at once: Safari reads the file a moment after the click.
+  setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
 }

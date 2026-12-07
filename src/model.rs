@@ -40,6 +40,8 @@ pub struct Member {
     pub id: String,
     pub name: String,
     pub user_id: Option<String>,
+    /// MobilePay number, shown to the people who owe them money.
+    pub phone: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -53,8 +55,10 @@ pub struct Expense {
     pub date: String,
     /// Member id.
     pub paid_by: String,
-    /// Member ids sharing the cost equally.
+    /// Member ids sharing the cost.
     pub split: Vec<String>,
+    /// One weight per person in `split` (shares like 2 and 1, or exact øre). Empty = equal shares.
+    pub weights: Vec<i64>,
     /// A repayment between two members: counts for balances, not for spending.
     pub settlement: bool,
     pub created_at: String,
@@ -72,7 +76,17 @@ pub struct Recurring {
     pub day: u8,
     /// yyyy-mm-dd of the next payment that is not recorded yet.
     pub next_due: String,
+    pub paid_by: String,
     pub split: Vec<String>,
+    pub weights: Vec<i64>,
+}
+
+/// A spending limit for one category: per month, or for the whole of an occasion.
+#[derive(Clone, Deserialize)]
+pub struct Budget {
+    pub id: String,
+    pub category: String,
+    pub ore: i64,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -86,6 +100,7 @@ pub struct Group {
     pub members: Vec<Member>,
     pub expenses: Vec<Expense>,
     pub recurring: Vec<Recurring>,
+    pub budgets: Vec<Budget>,
 }
 
 pub fn name_of(members: &[Member], id: &str) -> String {
@@ -108,7 +123,7 @@ pub fn icon(category: &str) -> &'static str {
     }
 }
 
-const MONTHS: [&str; 12] = [
+pub const MONTHS: [&str; 12] = [
     "January", "February", "March", "April", "May", "June",
     "July", "August", "September", "October", "November", "December",
 ];
@@ -132,9 +147,48 @@ pub fn shift_month(month: &str, by: i32) -> String {
     format!("{:04}-{:02}", n.div_euclid(12), n.rem_euclid(12) + 1)
 }
 
-/// One person's part of an amount split equally between `split`: nothing if they are not in it.
-pub fn share_of(ore: i64, split: &[String], member: &str) -> i64 {
-    split.iter().position(|m| m == member).map_or(0, |i| shares(ore, split.len())[i])
+/// One person's part of an amount split between `split`: nothing if they are not in it.
+pub fn share_of(ore: i64, split: &[String], weights: &[i64], member: &str) -> i64 {
+    split.iter().position(|m| m == member).map_or(0, |i| shares(ore, split.len(), weights)[i])
+}
+
+/// Search: every word typed must appear in the title, category, date, month name or payer.
+pub fn matches(e: &Expense, members: &[Member], query: &str) -> bool {
+    let hay = format!("{} {} {} {} {}", e.title, e.category, e.date, month_name(&e.date), name_of(members, &e.paid_by)).to_lowercase();
+    query.to_lowercase().split_whitespace().all(|word| hay.contains(word))
+}
+
+/// The group's entries as a spreadsheet file, oldest first. Semicolons and decimal commas: what Excel expects in Denmark.
+pub fn csv(g: &Group) -> String {
+    let cell = |s: &str| {
+        // Excel runs a cell that starts with one of these as a formula, and other people typed these titles.
+        let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{s}") } else { s.to_string() };
+        format!("\"{}\"", s.replace('"', "\"\""))
+    };
+    let plain = |ore: i64| format!("{},{:02}", ore / 100, ore % 100);
+    let mut list: Vec<&Expense> = g.expenses.iter().collect();
+    list.sort_by(|a, b| (&a.date, &a.created_at).cmp(&(&b.date, &b.created_at)));
+    // The first character tells Excel the file is UTF-8, so æ, ø and å survive.
+    let mut out = String::from("\u{feff}Date;What;Category;Amount;Paid by;Split;Repayment\r\n");
+    for e in list {
+        let parts: Vec<String> = e.split.iter().zip(shares(e.ore, e.split.len(), &e.weights))
+            .map(|(id, share)| format!("{} {}", name_of(&g.members, id), plain(share))).collect();
+        out += &format!("{};{};{};{};{};{};{}\r\n", e.date, cell(&e.title), cell(&e.category), plain(e.ore),
+            cell(&name_of(&g.members, &e.paid_by)), cell(&parts.join(", ")), if e.settlement { "yes" } else { "" });
+    }
+    out
+}
+
+/// A foreign amount (in hundredths) and the typed price of one unit in kr ("7,46") -> øre, rounded.
+pub fn convert(amount: i64, rate: &str) -> Option<i64> {
+    let rate = rate.trim().replace(',', ".");
+    let (whole, frac) = rate.split_once('.').unwrap_or((&rate, ""));
+    if !whole.chars().chain(frac.chars()).all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let digits: i128 = format!("{whole}{frac}").parse().ok()?;
+    let scale = 10i128.checked_pow(frac.len() as u32)?;
+    i64::try_from((amount as i128).checked_mul(digits)?.checked_add(scale / 2)? / scale).ok()
 }
 
 /// Sums (category, øre) pairs per category, biggest first.
@@ -187,10 +241,24 @@ pub fn fmt_kr(ore: i64) -> String {
     format!("{} kr", fmt_amount(ore))
 }
 
-/// Equal split. Leftover øre go to the first people, so shares always sum to the total.
-pub fn shares(ore: i64, n: usize) -> Vec<i64> {
-    let n = n as i64;
-    (0..n).map(|i| ore / n + (i < ore % n) as i64).collect()
+/// Splits an amount between `n` people by weight; without one weight each, equally.
+/// Leftover øre go to the first people who take part, so shares always sum to the total.
+pub fn shares(ore: i64, n: usize, weights: &[i64]) -> Vec<i64> {
+    let equal = vec![1; n];
+    let weights = if weights.len() == n { weights } else { &equal };
+    let sum: i128 = weights.iter().map(|w| *w as i128).sum();
+    if sum <= 0 {
+        return vec![0; n];
+    }
+    let mut out: Vec<i64> = weights.iter().map(|w| (ore as i128 * *w as i128 / sum) as i64).collect();
+    let mut left = ore - out.iter().sum::<i64>();
+    for (share, _) in out.iter_mut().zip(weights).filter(|(_, w)| **w > 0) {
+        if left > 0 {
+            *share += 1;
+            left -= 1;
+        }
+    }
+    out
 }
 
 /// Net position per member id, in `members` order: positive = gets money back, negative = owes.
@@ -201,7 +269,7 @@ pub fn balances<'a>(members: &[String], expenses: impl Iterator<Item = &'a Expen
         if let Some(p) = pos(&e.paid_by) {
             bal[p] += e.ore;
         }
-        for (who, share) in e.split.iter().zip(shares(e.ore, e.split.len())) {
+        for (who, share) in e.split.iter().zip(shares(e.ore, e.split.len(), &e.weights)) {
             if let Some(p) = pos(who) {
                 bal[p] -= share;
             }
@@ -235,7 +303,7 @@ mod tests {
     fn expense(ore: i64, paid_by: &str, split: &[&str]) -> Expense {
         Expense {
             id: String::new(), title: String::new(), ore, category: String::new(), date: String::new(),
-            paid_by: paid_by.into(), split: split.iter().map(|s| s.to_string()).collect(), settlement: false,
+            paid_by: paid_by.into(), split: split.iter().map(|s| s.to_string()).collect(), weights: vec![], settlement: false,
             created_at: String::new(),
         }
     }
@@ -243,17 +311,19 @@ mod tests {
     #[test]
     fn reads_what_supabase_sends() {
         let json = r#"[{"id":"g1","name":"Our flat","kind":"household","invite_code":"c1","created_by":"u1","created_at":"2026-11-30T10:00:00+00:00",
-            "members":[{"id":"m1","seq":1,"group_id":"g1","name":"Anna","user_id":"u1"},{"id":"m2","seq":2,"group_id":"g1","name":"Ben","user_id":null}],
+            "members":[{"id":"m1","seq":1,"group_id":"g1","name":"Anna","user_id":"u1","phone":"12345678"},
+                {"id":"m2","seq":2,"group_id":"g1","name":"Ben","user_id":null,"phone":null}],
             "expenses":[{"id":"e1","group_id":"g1","title":"Netto","ore":30000,"category":"Groceries","date":"2026-11-30",
-                "paid_by":"m1","split":["m1","m2"],"settlement":false,"created_at":"2026-11-30T10:05:00+00:00"}],
+                "paid_by":"m1","split":["m1","m2"],"weights":[],"settlement":false,"created_at":"2026-11-30T10:05:00+00:00"}],
             "recurring":[{"id":"r1","group_id":"g1","title":"Rent","ore":800001,"category":"Housing","day":1,"next_due":"2027-01-01",
-                "paid_by":"m1","split":["m1","m2"],"created_at":"2026-11-30T10:05:00+00:00"}]}]"#;
+                "paid_by":"m1","split":["m1","m2"],"weights":[],"created_at":"2026-11-30T10:05:00+00:00"}],
+            "budgets":[{"id":"b1","group_id":"g1","category":"Groceries","ore":300000}]}]"#;
         let groups: Vec<Group> = serde_json::from_str(json).unwrap();
         let g = &groups[0];
         let rent = &g.recurring[0];
-        assert_eq!((share_of(rent.ore, &rent.split, "m1"), share_of(rent.ore, &rent.split, "m2")), (400001, 400000));
-        assert_eq!(share_of(rent.ore, &rent.split, "someone else"), 0);
-        assert!(g.kind == Kind::Household && g.members[1].user_id.is_none());
+        assert_eq!((share_of(rent.ore, &rent.split, &rent.weights, "m1"), share_of(rent.ore, &rent.split, &rent.weights, "m2")), (400001, 400000));
+        assert_eq!(share_of(rent.ore, &rent.split, &rent.weights, "someone else"), 0);
+        assert!(g.kind == Kind::Household && g.members[1].user_id.is_none() && g.budgets[0].ore == 300000);
         let ids: Vec<String> = g.members.iter().map(|m| m.id.clone()).collect();
         assert_eq!(balances(&ids, g.expenses.iter()), vec![15000, -15000]);
         assert_eq!(name_of(&g.members, &g.expenses[0].paid_by), "Anna");
@@ -294,8 +364,50 @@ mod tests {
 
     #[test]
     fn shares_never_lose_an_ore() {
-        assert_eq!(shares(1000, 3), vec![334, 333, 333]);
-        assert_eq!(shares(100, 0), Vec::<i64>::new());
+        assert_eq!(shares(1000, 3, &[]), vec![334, 333, 333]);
+        assert_eq!(shares(100, 0, &[]), Vec::<i64>::new());
+    }
+
+    #[test]
+    fn uneven_splits() {
+        // Shares: 60 to 40, and 2 to 1 with an øre left over.
+        assert_eq!(shares(100000, 2, &[60, 40]), vec![60000, 40000]);
+        assert_eq!(shares(1000, 2, &[2, 1]), vec![667, 333]);
+        // Exact amounts come back as typed; someone with nothing never gets the leftover øre.
+        assert_eq!(shares(30000, 3, &[0, 12550, 17450]), vec![0, 12550, 17450]);
+        assert_eq!(shares(100, 3, &[0, 1, 1]), vec![0, 50, 50]);
+        assert_eq!(shares(101, 3, &[0, 1, 1]), vec![0, 51, 50]);
+        // Weights that do not fit the people are ignored rather than losing money.
+        assert_eq!(shares(1000, 2, &[5]), vec![500, 500]);
+
+        let mut dinner = expense(90000, "Anna", &["Anna", "Ben"]);
+        dinner.weights = vec![2, 1];
+        let members: Vec<String> = ["Anna", "Ben"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(balances(&members, [dinner].iter()), vec![30000, -30000]);
+    }
+
+    #[test]
+    fn converts_foreign_amounts() {
+        assert_eq!(convert(4500, "7,46"), Some(33570)); // 45,00 EUR
+        assert_eq!(convert(4500, "7.4605"), Some(33572)); // 335,7225 rounds down
+        assert_eq!(convert(150000, "0,05"), Some(7500)); // 1.500 JPY
+        assert_eq!(convert(100, "7,455"), Some(746)); // half an øre rounds up
+        assert_eq!((convert(100, ""), convert(100, "abc"), convert(100, "-7")), (None, None, None));
+    }
+
+    #[test]
+    fn searches_and_exports() {
+        let anna = Member { id: "a".into(), name: "Anna".into(), user_id: None, phone: None };
+        let ben = Member { id: "b".into(), name: "Ben".into(), user_id: None, phone: None };
+        let mut paint = expense(30001, "a", &["a", "b"]);
+        (paint.title, paint.category, paint.date) = ("=Bauhaus \"paint\"".into(), "Shopping".into(), "2026-04-12".into());
+        let members = [anna, ben];
+        assert!(matches(&paint, &members, "") && matches(&paint, &members, "bauhaus APRIL") && matches(&paint, &members, "anna shop"));
+        assert!(!matches(&paint, &members, "bauhaus may"));
+
+        let g = Group { members: members.to_vec(), expenses: vec![paint], ..Default::default() };
+        assert_eq!(csv(&g), "\u{feff}Date;What;Category;Amount;Paid by;Split;Repayment\r\n\
+            2026-04-12;\"'=Bauhaus \"\"paint\"\"\";\"Shopping\";300,01;\"Anna\";\"Anna 150,01, Ben 150,00\";\r\n");
     }
 
     #[test]

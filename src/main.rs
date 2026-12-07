@@ -6,6 +6,7 @@ use leptos::{ev, task::spawn_local};
 use model::*;
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashMap;
 use std::future::Future;
 use wasm_bindgen::prelude::*;
 
@@ -19,6 +20,12 @@ extern "C" {
     async fn login(email: &str, password: &str, name: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch)]
     async fn logout() -> Result<JsValue, JsValue>;
+    /// True if the page was opened from a password-reset email.
+    fn recovering() -> bool;
+    #[wasm_bindgen(catch)]
+    async fn reset_password(email: &str) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch)]
+    async fn set_password(password: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch)]
     async fn load() -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch)]
@@ -26,9 +33,12 @@ extern "C" {
     #[wasm_bindgen(catch)]
     async fn insert(table: &str, row: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch)]
+    async fn update(table: &str, id: &str, row: &str) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch)]
     async fn remove(table: &str, id: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch)]
     async fn copy(text: &str) -> Result<JsValue, JsValue>;
+    fn download(name: &str, text: &str);
 
     // Camera photo -> OCR text / barcode digits.
     #[wasm_bindgen(catch)]
@@ -60,6 +70,11 @@ fn confirm(question: &str) -> bool {
 
 fn go(hash: &str) {
     let _ = window().location().set_hash(hash);
+}
+
+/// Kept on this device only. None when the browser refuses (private mode).
+fn storage() -> Option<web_sys::Storage> {
+    window().local_storage().ok().flatten()
 }
 
 #[derive(Clone, PartialEq, Deserialize)]
@@ -137,6 +152,7 @@ fn main() {
 enum Screen {
     Loading,
     Login,
+    NewPassword,
     Join(String),
     Group(String),
     Home,
@@ -151,12 +167,18 @@ fn App() -> impl IntoView {
         busy: RwSignal::new(false),
     };
     let ready = RwSignal::new(false);
+    // Arrived from a password-reset email: already signed in by the link, and must now pick a password.
+    let recovery = RwSignal::new(recovering());
 
     // The URL hash is the route: "#<group id>" or "#join=<invite code>". It makes the phone's back
     // button work and lets an invite link survive the detour through the login screen.
     let hash = || window().location().hash().unwrap_or_default().trim_start_matches('#').to_string();
     let route = RwSignal::new(hash());
-    window_event_listener(ev::hashchange, move |_| route.set(hash()));
+    window_event_listener(ev::hashchange, move |_| {
+        // A complaint about one page should not follow the person to the next.
+        ctx.error.set(String::new());
+        route.set(hash());
+    });
     window_event_listener(ev::focus, move |_| {
         if ctx.user.with_untracked(Option::is_some) {
             spawn_local(async move {
@@ -181,6 +203,9 @@ fn App() -> impl IntoView {
         if ctx.user.with(Option::is_none) {
             return Screen::Login;
         }
+        if recovery.get() {
+            return Screen::NewPassword;
+        }
         let route = route.get();
         if let Some(code) = route.strip_prefix("join=") {
             return Screen::Join(code.to_string());
@@ -198,6 +223,7 @@ fn App() -> impl IntoView {
             {move || match screen.get() {
                 Screen::Loading => view! { <p class="loading">"Loading…"</p> }.into_any(),
                 Screen::Login => view! { <Login ctx joining=route.with_untracked(|r| r.starts_with("join=")) /> }.into_any(),
+                Screen::NewPassword => view! { <NewPassword ctx recovery /> }.into_any(),
                 Screen::Join(code) => view! { <Join ctx code /> }.into_any(),
                 Screen::Group(id) => view! { <GroupPage ctx id /> }.into_any(),
                 Screen::Home => view! { <Home ctx /> }.into_any(),
@@ -213,6 +239,29 @@ fn Login(ctx: Ctx, joining: bool) -> impl IntoView {
     let name = RwSignal::new(String::new());
     let email = RwSignal::new(String::new());
     let password = RwSignal::new(String::new());
+    let info = RwSignal::new("");
+
+    let forgot = move |_| {
+        let email = email.get().trim().to_string();
+        if email.is_empty() {
+            return ctx.error.set("Type your email above first, then tap “Forgot password”.".into());
+        }
+        if ctx.busy.get() {
+            return;
+        }
+        ctx.busy.set(true);
+        spawn_local(async move {
+            let result = reset_password(&email).await;
+            ctx.busy.set(false);
+            match result {
+                Ok(_) => {
+                    ctx.error.set(String::new());
+                    info.set("If that address has an account, an email with a reset link is on its way. Open the link on this device.");
+                }
+                Err(e) => ctx.error.set(message(e)),
+            }
+        });
+    };
 
     let submit = move |ev: ev::SubmitEvent| {
         ev.prevent_default();
@@ -257,14 +306,46 @@ fn Login(ctx: Ctx, joining: bool) -> impl IntoView {
         <button type="button" class="quiet" on:click=move |_| new_account.update(|n| *n = !*n)>
             {move || if new_account.get() { "I already have an account" } else { "Create a new account" }}
         </button>
-        <p><small>"No emails are sent, so a forgotten password cannot be reset from here. Keep it somewhere safe."</small></p>
+        <Show when=move || !new_account.get()>
+            <button type="button" class="quiet" disabled=move || ctx.busy.get() on:click=forgot>"Forgot password"</button>
+        </Show>
+        <p role="status">{move || info.get()}</p>
     }
+}
+
+#[component]
+fn NewPassword(ctx: Ctx, recovery: RwSignal<bool>) -> impl IntoView {
+    let password = RwSignal::new(String::new());
+    let submit = move |ev: ev::SubmitEvent| {
+        ev.prevent_default();
+        let new = password.get();
+        if new.chars().count() < 8 {
+            return ctx.error.set("Pick a password of at least 8 characters.".into());
+        }
+        ctx.save(async move { set_password(&new).await }, move |_| recovery.set(false));
+    };
+    view! {
+        <h1>"Choose a new password"</h1>
+        <form on:submit=submit>
+            <label>"New password"<input type="password" bind:value=password minlength="8" autocomplete="new-password" /></label>
+            <button type="submit" disabled=move || ctx.busy.get()>"Save password"</button>
+        </form>
+        <button type="button" class="quiet" on:click=move |_| recovery.set(false)>"Not now"</button>
+    }
+}
+
+/// Each space with this account's member id in it.
+fn mine<'a>(groups: &'a [Group], user: &str) -> Vec<(&'a Group, &'a str)> {
+    groups.iter().filter_map(|g| {
+        let m = g.members.iter().find(|m| m.user_id.as_deref() == Some(user))?;
+        Some((g, m.id.as_str()))
+    }).collect()
 }
 
 /// What one member carries of a group's spending in a month, as (category, øre) per expense.
 fn spent<'a>(g: &'a Group, member: &'a str, month: &'a str) -> impl Iterator<Item = (&'a str, i64)> {
     let in_month = move |e: &&Expense| !e.settlement && e.date.starts_with(month);
-    g.expenses.iter().filter(in_month).map(move |e| (e.category.as_str(), share_of(e.ore, &e.split, member)))
+    g.expenses.iter().filter(in_month).map(move |e| (e.category.as_str(), share_of(e.ore, &e.split, &e.weights, member)))
 }
 
 /// One member's net position in a group: positive = gets money back.
@@ -275,21 +356,33 @@ fn balance_of(g: &Group, member: &str) -> i64 {
 }
 
 /// One row per category with a bar, the biggest filling the width.
-fn category_bars(sums: Vec<(String, i64)>) -> impl IntoView {
+/// A category with a budget fills towards its budget instead, and shows even before anything is spent.
+fn category_bars(mut sums: Vec<(String, i64)>, budgets: &[Budget]) -> impl IntoView {
+    for b in budgets {
+        if !sums.iter().any(|(category, _)| *category == b.category) {
+            sums.push((b.category.clone(), 0));
+        }
+    }
     if sums.is_empty() {
         return view! { <p class="empty">"Nothing spent yet."</p> }.into_any();
     }
     let top = sums[0].1.max(1);
     view! {
         <ul class="list">
-            {sums.into_iter().map(|(category, sum)| view! {
-                <li class="row">
-                    <span class="ico" aria-hidden="true">{icon(&category)}</span>
-                    <span class="grow">
-                        <span class="row"><span>{category}</span><span class="num">{fmt_kr(sum)}</span></span>
-                        <span class="bar"><i style=format!("width:{}%", sum * 100 / top)></i></span>
-                    </span>
-                </li>
+            {sums.into_iter().map(|(category, sum)| {
+                let (amount, fill, over) = match budgets.iter().find(|b| b.category == category) {
+                    Some(b) => (format!("{} of {}", fmt_amount(sum), fmt_kr(b.ore)), (sum * 100 / b.ore.max(1)).min(100), sum > b.ore),
+                    None => (fmt_kr(sum), sum * 100 / top, false),
+                };
+                view! {
+                    <li class="row">
+                        <span class="ico" aria-hidden="true">{icon(&category)}</span>
+                        <span class="grow">
+                            <span class="row"><span>{category}</span><span class=if over { "num neg" } else { "num" }>{amount}</span></span>
+                            <span class=if over { "bar over" } else { "bar" }><i style=format!("width:{fill}%")></i></span>
+                        </span>
+                    </li>
+                }
             }).collect_view()}
         </ul>
     }.into_any()
@@ -339,11 +432,8 @@ fn Home(ctx: Ctx) -> impl IntoView {
 
     let overview = move || ctx.groups.with(|gs| {
         let month = today()[..7].to_string();
-        // Each space with this account's member id in it. Every figure on this page is the account's own share.
-        let mine: Vec<(&Group, &str)> = gs.iter().filter_map(|g| {
-            let m = g.members.iter().find(|m| my_id.with_value(|id| m.user_id.as_deref() == Some(id.as_str())))?;
-            Some((g, m.id.as_str()))
-        }).collect();
+        // Every figure on this page is the account's own share.
+        let mine = my_id.with_value(|id| mine(gs, id));
         let total = |month: &str| -> i64 { mine.iter().flat_map(|&(g, m)| spent(g, m, month)).map(|(_, ore)| ore).sum() };
         let months: Vec<String> = (-5..=0).map(|by| shift_month(&month, by)).collect();
         let totals: Vec<i64> = months.iter().map(|m| total(m)).collect();
@@ -357,7 +447,7 @@ fn Home(ctx: Ctx) -> impl IntoView {
         let (owed_class, owe_class) = (if owed > 0 { "stat pos" } else { "stat" }, if owe > 0 { "stat neg" } else { "stat" });
 
         let mut fixed: Vec<(&Recurring, &str, i64)> =
-            mine.iter().flat_map(|&(g, m)| g.recurring.iter().map(move |r| (r, g.name.as_str(), share_of(r.ore, &r.split, m)))).collect();
+            mine.iter().flat_map(|&(g, m)| g.recurring.iter().map(move |r| (r, g.name.as_str(), share_of(r.ore, &r.split, &r.weights, m)))).collect();
         fixed.sort_by(|a, b| a.0.next_due.cmp(&b.0.next_due));
         let fixed_sum: i64 = fixed.iter().map(|f| f.2).sum();
 
@@ -415,7 +505,7 @@ fn Home(ctx: Ctx) -> impl IntoView {
 
             <section>
                 <h2>{format!("Where it went in {}", month_name(&month))}</h2>
-                {category_bars(categories)}
+                {category_bars(categories, &[])}
             </section>
 
             <section>
@@ -461,12 +551,60 @@ fn Home(ctx: Ctx) -> impl IntoView {
         }
     });
 
+    // One row per category with a column per month, so a creeping category shows up.
+    let year = RwSignal::new(today()[..4].parse::<i32>().unwrap_or_default());
+    let year_view = move || ctx.groups.with(|gs| {
+        let year = year.get().to_string();
+        let mine = my_id.with_value(|id| mine(gs, id));
+        let months: Vec<Vec<(String, i64)>> = (1..=12).map(|month| {
+            let month = format!("{year}-{month:02}");
+            by_category(mine.iter().flat_map(|&(g, m)| spent(g, m, &month)))
+        }).collect();
+        let row = |ico: &'static str, name: String, per_month: Vec<i64>| {
+            let peak = per_month.iter().copied().max().unwrap_or(0).max(1);
+            let spoken: Vec<String> =
+                per_month.iter().zip(MONTHS).filter(|(sum, _)| **sum > 0).map(|(sum, month)| format!("{month} {}", fmt_kr(*sum))).collect();
+            view! {
+                <li class="row">
+                    <span class="ico" aria-hidden="true">{ico}</span>
+                    <span class="grow">
+                        <span class="row"><span>{name}</span><span class="num">{fmt_kr(per_month.iter().sum())}</span></span>
+                        <span class="months" role="img" aria-label=spoken.join(", ")>
+                            {per_month.iter().map(|sum| view! { <i style=format!("height:{}%", sum * 100 / peak)></i> }).collect_view()}
+                        </span>
+                    </span>
+                </li>
+            }
+        };
+        let everything = months.iter().map(|m| m.iter().map(|(_, sum)| *sum).sum::<i64>()).collect();
+        let categories = by_category(mine.iter().flat_map(|&(g, m)| spent(g, m, &year)));
+        view! {
+            <ul class="list">
+                {row("📅", "Everything".into(), everything)}
+                {categories.into_iter().map(|(category, _)| {
+                    let per_month = months.iter().map(|m| m.iter().find(|(c, _)| *c == category).map_or(0, |(_, sum)| *sum)).collect();
+                    row(icon(&category), category, per_month)
+                }).collect_view()}
+            </ul>
+        }
+    });
+
     view! {
         <header class="top">
             <h1 class="brand"><img src="logo.svg" alt="" width="40" height="40" />"CoinSpender"</h1>
             <button type="button" class="quiet" on:click=sign_out>"Sign out"</button>
         </header>
         {overview}
+        <details class="card">
+            <summary>"The year, month by month"</summary>
+            <div class="row">
+                <button type="button" class="quiet" on:click=move |_| year.update(|y| *y -= 1)>{move || format!("‹ {}", year.get() - 1)}</button>
+                <strong>{move || year.get()}</strong>
+                <button type="button" class="quiet" on:click=move |_| year.update(|y| *y += 1)>{move || format!("{} ›", year.get() + 1)}</button>
+            </div>
+            <p><small>"Your share in every space. Each row has one column per month, January to December."</small></p>
+            {year_view}
+        </details>
         <details class="card">
             <summary>"New household or occasion"</summary>
             <form on:submit=create>
@@ -575,40 +713,135 @@ fn GroupPage(ctx: Ctx, id: String) -> impl IntoView {
     let shared = first.kind != Kind::Personal;
     let all_time = first.kind == Kind::Occasion;
     let creator = first.created_by == me;
+    let created_by = first.created_by.clone();
     let my_member = first.members.iter().find(|m| m.user_id.as_deref() == Some(me.as_str())).or(first.members.first());
+    let my_member = StoredValue::new(my_member.map(|m| m.id.clone()).unwrap_or_default());
+    let everyone = move || ctx.groups.with_untracked(find).members.into_iter().map(|m| m.id).collect::<Vec<_>>();
 
     let title = RwSignal::new(String::new());
     let amount = RwSignal::new(String::new());
     let category = RwSignal::new(CATEGORIES[0].to_string());
     let date = RwSignal::new(today());
     let repeat = RwSignal::new(false);
-    let paid_by = RwSignal::new(my_member.map(|m| m.id.clone()).unwrap_or_default());
-    let split = RwSignal::new(first.members.iter().map(|m| m.id.clone()).collect::<Vec<_>>());
+    let paid_by = RwSignal::new(my_member.get_value());
+    let split = RwSignal::new(everyone());
+    // How the cost is split: "equal", "shares" (2 to 1) or "amounts" (exact kr each).
+    let mode = RwSignal::new("equal".to_string());
+    // What is typed next to each person in an uneven split, by member id.
+    let parts = RwSignal::new(HashMap::<String, String>::new());
+    // The entry being changed, as (table, id). None = the form adds a new one.
+    let editing = RwSignal::new(None::<(&'static str, String)>);
+    // An occasion abroad: the currency paid in and what one unit costs in kr, as last used on this device.
+    let currency_key = StoredValue::new(format!("currency:{}", first.id));
+    let remembered = storage().and_then(|s| currency_key.with_value(|key| s.get_item(key).ok().flatten())).unwrap_or_default();
+    let (code, price) = remembered.split_once(' ').unwrap_or_default();
+    let currency = RwSignal::new(code.to_string());
+    let rate = RwSignal::new(price.to_string());
     let new_member = RwSignal::new(String::new());
-    let error = RwSignal::new("");
+    let budget_category = RwSignal::new(CATEGORIES[0].to_string());
+    let budget_amount = RwSignal::new(String::new());
+    let query = RwSignal::new(String::new());
+    let error = RwSignal::new(String::new());
     let status = RwSignal::new(String::new());
+    let pay_status = RwSignal::new(String::new());
     let invite_status = RwSignal::new("");
     let sheet = NodeRef::<leptos::html::Details>::new();
 
+    // The currency code typed for an occasion, unless it is kroner. Changing an entry is always in kr.
+    let foreign = move || {
+        let code = currency.get().trim().to_uppercase();
+        (all_time && editing.with(Option::is_none) && !matches!(code.as_str(), "" | "KR" | "DKK")).then_some(code)
+    };
+
+    // Empties the form and closes it. A split by shares stays for the next expense: in a household it is the same every time.
+    let clear = move || {
+        if editing.get_untracked().is_some() || mode.get_untracked() != "shares" {
+            mode.set("equal".into());
+            parts.set(HashMap::new());
+        }
+        if editing.get_untracked().is_some() {
+            editing.set(None);
+            date.set(today());
+            paid_by.set(my_member.get_value());
+            split.set(everyone());
+        }
+        title.set(String::new());
+        amount.set(String::new());
+        status.set(String::new());
+        error.set(String::new());
+        repeat.set(false);
+        if let Some(sheet) = sheet.get_untracked() {
+            sheet.set_open(false);
+        }
+    };
+
+    // Puts an entry into the form to be changed. A monthly payment arrives dressed as an expense dated its next payment.
+    let start_edit = move |table: &'static str, e: Expense| {
+        let amounts = e.weights.iter().sum::<i64>() == e.ore;
+        mode.set(if e.weights.is_empty() { "equal" } else if amounts { "amounts" } else { "shares" }.into());
+        parts.set(e.split.iter().cloned().zip(e.weights.iter().map(|w| if amounts { fmt_amount(*w) } else { w.to_string() })).collect());
+        title.set(e.title);
+        amount.set(fmt_amount(e.ore));
+        category.set(e.category);
+        date.set(e.date);
+        paid_by.set(e.paid_by);
+        split.set(e.split);
+        repeat.set(false);
+        status.set(String::new());
+        error.set(String::new());
+        editing.set(Some((table, e.id)));
+        if let Some(sheet) = sheet.get_untracked() {
+            sheet.set_open(true);
+            sheet.scroll_into_view();
+        }
+    };
+
     let add = move |ev: ev::SubmitEvent| {
         ev.prevent_default();
-        let (what, people, when) = (title.get().trim().to_string(), split.get(), date.get());
-        let Some(ore) = parse_ore(&amount.get()).filter(|ore| *ore > 0) else {
-            return error.set("Enter the amount, for example 123,45.");
+        let (mut what, people, when) = (title.get().trim().to_string(), split.get(), date.get());
+        let Some(typed) = parse_ore(&amount.get()).filter(|ore| *ore > 0) else {
+            return error.set("Enter the amount, for example 123,45.".into());
         };
         // A date input gives yyyy-mm-dd or nothing.
         if what.is_empty() || people.is_empty() || when.len() != 10 {
-            return error.set("Add a description, a date and at least one person to split between.");
+            return error.set("Add a description, a date and at least one person to split between.".into());
         }
-        let monthly = repeat.get();
+        let how = mode.get();
+        // One weight per person, in the order of `people`. An empty box is 1 share, or 0 kr.
+        let weights: Option<Vec<i64>> = parts.with(|parts| {
+            let part = |m: &String| parts.get(m).map(|s| s.trim()).filter(|s| !s.is_empty());
+            match how.as_str() {
+                "shares" => people.iter().map(|m| part(m).map_or(Some(1), |s| s.parse::<i64>().ok().filter(|n| (0..=100_000).contains(n)))).collect(),
+                "amounts" => people.iter().map(|m| part(m).map_or(Some(0), parse_ore)).collect(),
+                _ => Some(vec![]),
+            }
+        });
+        let Some(weights) = weights.filter(|w| w.is_empty() || w.iter().any(|n| *n > 0)) else {
+            return error.set(if how == "shares" { "Give each person a whole number of shares, for example 2 and 1." } else { "Give each person an amount, for example 123,45." }.into());
+        };
+        if how == "amounts" && weights.iter().try_fold(0i64, |sum, n| sum.checked_add(*n)) != Some(typed) {
+            return error.set(format!("The amounts per person must add up to {}.", fmt_amount(typed)));
+        }
+        let ore = match foreign() {
+            Some(code) => {
+                let Some(ore) = convert(typed, &rate.get()).filter(|ore| *ore > 0) else {
+                    return error.set(format!("Enter what 1 {code} costs in kr, for example 7,46."));
+                };
+                // shortcut: the foreign amount is kept only in the title; give it its own columns if it ever needs summing.
+                what = format!("{what} ({} {code})", fmt_amount(typed));
+                ore
+            }
+            None => typed,
+        };
+        let edit = editing.get();
+        let monthly = edit.as_ref().map_or(repeat.get(), |(table, _)| *table == "recurring");
         // Every month from the start date up to today is recorded at once, so an old date would flood the list.
         if monthly && when[..7] < *shift_month(&today()[..7], -1) {
-            return error.set("A monthly payment can start last month at the earliest.");
+            return error.set("A monthly payment can start last month at the earliest.".into());
         }
-        error.set("");
+        error.set(String::new());
         let mut row = json!({
-            "group_id": id.get_value(), "title": what, "ore": ore, "category": category.get(),
-            "paid_by": paid_by.get(), "split": people,
+            "title": what, "ore": ore, "category": category.get(), "paid_by": paid_by.get(), "split": people, "weights": weights,
         });
         let table = if monthly {
             row["day"] = json!(when[8..].parse::<u8>().unwrap_or(1));
@@ -618,17 +851,27 @@ fn GroupPage(ctx: Ctx, id: String) -> impl IntoView {
             row["date"] = json!(when);
             "expenses"
         };
-        let row = row.to_string();
         // The form is only cleared once the expense is safely stored.
-        ctx.save(async move { insert(table, &row).await }, move |_| {
-            title.set(String::new());
-            amount.set(String::new());
-            status.set(String::new());
-            repeat.set(false);
-            if let Some(sheet) = sheet.get_untracked() {
-                sheet.set_open(false);
+        match edit {
+            Some((_, entry)) => {
+                let row = row.to_string();
+                ctx.save(async move { update(table, &entry, &row).await }, move |_| clear());
             }
-        });
+            None => {
+                row["group_id"] = json!(id.get_value());
+                let row = row.to_string();
+                let used = foreign().map(|code| format!("{code} {}", rate.get().trim()));
+                ctx.save(async move { insert(table, &row).await }, move |_| {
+                    if let Some(storage) = storage().filter(|_| all_time) {
+                        let _ = currency_key.with_value(|key| match &used {
+                            Some(used) => storage.set_item(key, used),
+                            None => storage.remove_item(key),
+                        });
+                    }
+                    clear();
+                });
+            }
+        }
     };
 
     let add_member = move |ev: ev::SubmitEvent| {
@@ -648,6 +891,33 @@ fn GroupPage(ctx: Ctx, id: String) -> impl IntoView {
             }
             new_member.set(String::new());
         });
+    };
+
+    // An amount sets or changes the category's budget; an empty box removes it.
+    let set_budget = move |ev: ev::SubmitEvent| {
+        ev.prevent_default();
+        let (category, typed) = (budget_category.get(), budget_amount.get());
+        let existing = group().budgets.into_iter().find(|b| b.category == category).map(|b| b.id);
+        let done = move |_| budget_amount.set(String::new());
+        match (parse_ore(&typed).filter(|ore| *ore > 0), existing) {
+            (Some(ore), Some(budget)) => {
+                let row = json!({ "ore": ore }).to_string();
+                ctx.save(async move { update("budgets", &budget, &row).await }, done);
+            }
+            (Some(ore), None) => {
+                let row = json!({ "group_id": id.get_value(), "category": category, "ore": ore }).to_string();
+                ctx.save(async move { insert("budgets", &row).await }, done);
+            }
+            (None, Some(budget)) if typed.trim().is_empty() => ctx.save(async move { remove("budgets", &budget).await }, done),
+            (None, None) if typed.trim().is_empty() => {}
+            _ => ctx.error.set("Enter the budget in kr, for example 3000.".into()),
+        }
+    };
+
+    let export = move |_| {
+        let g = group();
+        let name: String = g.name.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
+        download(&format!("{name}.csv"), &csv(&g));
     };
 
     let delete_group = move |_| {
@@ -756,13 +1026,13 @@ fn GroupPage(ctx: Ctx, id: String) -> impl IntoView {
                 </section>
                 <section>
                     <h2>"By category"</h2>
-                    {category_bars(sums)}
+                    {category_bars(sums, &g.budgets)}
                 </section>
             }
         }}
 
         <details class="add" node_ref=sheet>
-            <summary>"Add expense"</summary>
+            <summary>{move || if editing.with(Option::is_some) { "Change entry" } else { "Add expense" }}</summary>
             <form on:submit=add>
                 <div class="scan">
                     <label class="btn">"Scan receipt"
@@ -774,14 +1044,37 @@ fn GroupPage(ctx: Ctx, id: String) -> impl IntoView {
                 </div>
                 <p role="status">{move || status.get()}</p>
                 <label>"What"<input bind:value=title placeholder="Netto, rent, pizza…" /></label>
-                <label>"Amount (kr)"<input bind:value=amount inputmode="decimal" placeholder="123,45" /></label>
+                <label>{move || format!("Amount ({})", foreign().unwrap_or("kr".into()))}
+                    <input bind:value=amount inputmode="decimal" placeholder="123,45" />
+                </label>
+                <Show when=move || all_time && editing.with(Option::is_none)>
+                    <div class="row">
+                        <label class="grow">"Currency, if not kr"<input bind:value=currency placeholder="EUR" maxlength="3" autocapitalize="characters" /></label>
+                        <label class="grow" hidden=move || foreign().is_none()>
+                            {move || format!("1 {} in kr", foreign().unwrap_or_default())}
+                            <input bind:value=rate inputmode="decimal" placeholder="7,46" />
+                        </label>
+                    </div>
+                    // What will be recorded, so a mistyped rate is seen before it is saved.
+                    <p role="status">{move || {
+                        let ore = parse_ore(&amount.get()).and_then(|typed| convert(typed, &rate.get())).filter(|ore| *ore > 0)?;
+                        foreign().map(|_| format!("Recorded as {}.", fmt_kr(ore)))
+                    }}</p>
+                </Show>
                 <label>"Category"
                     <select on:change=move |ev| category.set(event_target_value(&ev))>
                         {CATEGORIES.into_iter().map(|c| view! { <option prop:selected=move || category.get() == c>{c}</option> }).collect_view()}
                     </select>
                 </label>
-                <label>{move || if repeat.get() { "First payment" } else { "Date" }}<input type="date" bind:value=date /></label>
-                <label class="check">
+                <label>
+                    {move || match editing.get() {
+                        Some(("recurring", _)) => "Next payment",
+                        None if repeat.get() => "First payment",
+                        _ => "Date",
+                    }}
+                    <input type="date" bind:value=date />
+                </label>
+                <label class="check" hidden=move || editing.with(Option::is_some)>
                     <input type="checkbox" prop:checked=move || repeat.get() on:change=move |_| repeat.update(|r| *r = !*r) />
                     "Repeat every month"
                 </label>
@@ -798,26 +1091,39 @@ fn GroupPage(ctx: Ctx, id: String) -> impl IntoView {
                         </select>
                     </label>
                     <fieldset>
-                        <legend>"Split equally between"</legend>
+                        <legend>"Split between"</legend>
+                        <select aria-label="How to split" on:change=move |ev| mode.set(event_target_value(&ev))>
+                            {[("equal", "Equally"), ("shares", "By shares, like 2 to 1"), ("amounts", "By exact amounts")].into_iter().map(|(value, text)| view! {
+                                <option value=value prop:selected=move || mode.get() == value>{text}</option>
+                            }).collect_view()}
+                        </select>
                         {move || group().members.into_iter().map(|m| {
-                            let (shown, toggled) = (m.id.clone(), m.id);
+                            let (shown, toggled, taking_part, read, written) = (m.id.clone(), m.id.clone(), m.id.clone(), m.id.clone(), m.id);
                             let toggle = move |_| split.update(|s| match s.iter().position(|x| *x == toggled) {
                                 Some(i) => { s.remove(i); }
                                 None => s.push(toggled.clone()),
                             });
                             view! {
-                                <label class="check">
-                                    <input type="checkbox" prop:checked=move || split.with(|s| s.contains(&shown)) on:change=toggle />
-                                    {m.name}
-                                </label>
+                                <div class="row">
+                                    <label class="check grow">
+                                        <input type="checkbox" prop:checked=move || split.with(|s| s.contains(&shown)) on:change=toggle />
+                                        {m.name.clone()}
+                                    </label>
+                                    <input class="part" inputmode="decimal" aria-label=format!("{}'s part", m.name)
+                                        hidden=move || mode.get() == "equal" || !split.with(|s| s.contains(&taking_part))
+                                        placeholder=move || if mode.get() == "shares" { "1" } else { "0,00" }
+                                        prop:value=move || parts.with(|p| p.get(&read).cloned().unwrap_or_default())
+                                        on:input=move |ev| parts.update(|p| { p.insert(written.clone(), event_target_value(&ev)); }) />
+                                </div>
                             }
                         }).collect_view()}
                     </fieldset>
                 })}
                 <p class="error" role="alert">{move || error.get()}</p>
                 <button type="submit" disabled=move || ctx.busy.get()>
-                    {move || if repeat.get() { "Add monthly payment" } else { "Add expense" }}
+                    {move || if editing.with(Option::is_some) { "Save changes" } else if repeat.get() { "Add monthly payment" } else { "Add expense" }}
                 </button>
+                <button type="button" class="quiet wide" hidden=move || editing.with(Option::is_none) on:click=move |_| clear()>"Cancel"</button>
             </form>
         </details>
 
@@ -831,16 +1137,33 @@ fn GroupPage(ctx: Ctx, id: String) -> impl IntoView {
                     let payments = settle(&bal).into_iter().map(|(from, to, ore)| {
                         let (from, to) = (g.members[from].clone(), g.members[to].clone());
                         let text = format!("{} pays {} {}", from.name, to.name, fmt_kr(ore));
+                        let number = to.phone.clone();
+                        // shortcut: MobilePay documents no link for paying a private person. This older, unofficial one is
+                        // unconfirmed; if phones ignore it, delete the link and keep "Copy number".
+                        let open_link = number.as_ref().map(|number| {
+                            format!("mobilepay://send?phone={}&amount={}.{:02}&comment=CoinSpender", number.trim_start_matches("+45"), ore / 100, ore % 100)
+                        });
+                        let copy_number = number.clone().map(|number| move |_| {
+                            let (number, copied) = (number.clone(), format!("Number copied. Open MobilePay, paste it under Send and send {}. Then tap Mark paid.", fmt_kr(ore)));
+                            spawn_local(async move {
+                                pay_status.set(match copy(&number).await {
+                                    Ok(_) => copied,
+                                    Err(_) => "Couldn't copy automatically. Type the number shown above into MobilePay.".into(),
+                                });
+                            });
+                        });
                         let pay = move |_| {
                             let row = json!({
                                 "group_id": id.get_value(), "title": format!("{} paid {}", from.name, to.name), "ore": ore,
                                 "category": "Settlement", "date": today(), "paid_by": from.id, "split": [to.id], "settlement": true,
                             }).to_string();
-                            ctx.save(async move { insert("expenses", &row).await }, |_| {});
+                            ctx.save(async move { insert("expenses", &row).await }, move |_| pay_status.set(String::new()));
                         };
                         view! {
-                            <li class="row">
-                                <span>{text}</span>
+                            <li class="row pay">
+                                <span class="grow">{text}{number.map(|number| view! { <small>{format!("MobilePay {number}")}</small> })}</span>
+                                {open_link.map(|link| view! { <a class="btn quiet" href=link>"Open MobilePay"</a> })}
+                                {copy_number.map(|copy_number| view! { <button type="button" class="quiet" on:click=copy_number>"Copy number"</button> })}
                                 <button type="button" disabled=move || ctx.busy.get() on:click=pay>"Mark paid"</button>
                             </li>
                         }
@@ -870,10 +1193,7 @@ fn GroupPage(ctx: Ctx, id: String) -> impl IntoView {
                         }}
                     }
                 }}
-                <form class="inline" on:submit=add_member>
-                    <input bind:value=new_member placeholder="Add a person" aria-label="Add a person" />
-                    <button type="submit">"Add"</button>
-                </form>
+                <p role="status">{move || pay_status.get()}</p>
             </section>
         })}
 
@@ -885,7 +1205,12 @@ fn GroupPage(ctx: Ctx, id: String) -> impl IntoView {
                     <h2>"Monthly payments"</h2>
                     <ul class="list">
                         {monthly.into_iter().map(|r| {
-                            let label = format!("Stop {}", r.title);
+                            let (change_label, label) = (format!("Change {}", r.title), format!("Stop {}", r.title));
+                            let entry = Expense {
+                                id: r.id.clone(), title: r.title.clone(), ore: r.ore, category: r.category.clone(), date: r.next_due.clone(),
+                                paid_by: r.paid_by, split: r.split, weights: r.weights, settlement: false, created_at: String::new(),
+                            };
+                            let change = move |_| start_edit("recurring", entry.clone());
                             let stop = move |_| if confirm("Stop this monthly payment? What is already recorded stays.") {
                                 let recurring_id = r.id.clone();
                                 ctx.save(async move { remove("recurring", &recurring_id).await }, |_| {});
@@ -895,6 +1220,7 @@ fn GroupPage(ctx: Ctx, id: String) -> impl IntoView {
                                     <span class="ico" aria-hidden="true">{icon(&r.category)}</span>
                                     <span class="grow"><strong>{r.title}</strong><small>{format!("Day {} of the month · next {}", r.day, short_date(&r.next_due))}</small></span>
                                     <span class="num">{fmt_kr(r.ore)}</span>
+                                    <button type="button" class="del" aria-label=change_label on:click=change>"✎"</button>
                                     <button type="button" class="del" aria-label=label on:click=stop>"✕"</button>
                                 </li>
                             }
@@ -906,6 +1232,10 @@ fn GroupPage(ctx: Ctx, id: String) -> impl IntoView {
 
         <section>
             <h2>"Expenses"</h2>
+            <div class="inline search">
+                <input type="search" bind:value=query placeholder="Search: store, category, month…" aria-label="Search expenses" />
+                <button type="button" class="quiet" on:click=export>"Save as CSV"</button>
+            </div>
             <ul class="list">
                 {move || {
                     let g = group();
@@ -914,18 +1244,30 @@ fn GroupPage(ctx: Ctx, id: String) -> impl IntoView {
                     if list.is_empty() {
                         return view! { <li class="empty">"Nothing here yet."</li> }.into_any();
                     }
+                    query.with(|query| list.retain(|e| matches(e, &g.members, query)));
+                    if list.is_empty() {
+                        return view! { <li class="empty">"Nothing matches that search."</li> }.into_any();
+                    }
                     list.into_iter().map(|e| {
                         let payer = if shared && !e.settlement { format!(" · {} paid", name_of(&g.members, &e.paid_by)) } else { String::new() };
-                        let label = format!("Delete {}", e.title);
+                        let uneven = if e.weights.is_empty() { "" } else { " · uneven split" };
+                        let (change_label, label) = (format!("Change {}", e.title), format!("Delete {}", e.title));
+                        // A repayment is not changed, only deleted and marked paid again.
+                        let change = (!e.settlement).then(|| {
+                            let entry = e.clone();
+                            move |_| start_edit("expenses", entry.clone())
+                        });
+                        let expense_id = e.id.clone();
                         let delete = move |_| if confirm("Delete this entry?") {
-                            let expense_id = e.id.clone();
+                            let expense_id = expense_id.clone();
                             ctx.save(async move { remove("expenses", &expense_id).await }, |_| {});
                         };
                         view! {
                             <li class="row">
                                 <span class="ico" aria-hidden="true">{icon(&e.category)}</span>
-                                <span class="grow"><strong>{e.title}</strong><small>{format!("{} · {}{}", e.category, short_date(&e.date), payer)}</small></span>
+                                <span class="grow"><strong>{e.title}</strong><small>{format!("{} · {}{}{}", e.category, short_date(&e.date), payer, uneven)}</small></span>
                                 <span class="num">{fmt_kr(e.ore)}</span>
+                                {change.map(|change| view! { <button type="button" class="del" aria-label=change_label on:click=change>"✎"</button> })}
                                 <button type="button" class="del" aria-label=label on:click=delete>"✕"</button>
                             </li>
                         }
@@ -933,6 +1275,80 @@ fn GroupPage(ctx: Ctx, id: String) -> impl IntoView {
                 }}
             </ul>
         </section>
+
+        <details class="card">
+            <summary>{if all_time { "Budgets" } else { "Monthly budgets" }}</summary>
+            <p>"Pick a category and what it may cost. Its bar at the top then fills towards the budget. Leave the amount empty to remove a budget."</p>
+            <form class="inline" on:submit=set_budget>
+                <select aria-label="Category" on:change=move |ev| budget_category.set(event_target_value(&ev))>
+                    {CATEGORIES.into_iter().map(|c| view! { <option prop:selected=move || budget_category.get() == c>{c}</option> }).collect_view()}
+                </select>
+                <input bind:value=budget_amount inputmode="decimal" placeholder="kr" aria-label="Budget in kr" />
+                <button type="submit" disabled=move || ctx.busy.get()>"Set"</button>
+            </form>
+        </details>
+
+        {shared.then(|| view! {
+            <details class="card">
+                <summary>"People"</summary>
+                <p>"A MobilePay number is shown to the others in this group when they owe that person money."</p>
+                {move || group().members.into_iter().map(|m| {
+                    let name = RwSignal::new(m.name.clone());
+                    let phone = RwSignal::new(m.phone.clone().unwrap_or_default());
+                    let myself = m.user_id.as_deref() == Some(me.as_str());
+                    // The creator stays (they delete the group instead); someone who has joined is removed by themselves or the creator.
+                    let removable = m.user_id.as_deref() != Some(created_by.as_str()) && (myself || creator || m.user_id.is_none());
+                    let (member_id, leaving, old_name, shown_name) = (m.id.clone(), m.id, m.name.clone(), m.name.clone());
+                    let save = move |ev: ev::SubmitEvent| {
+                        ev.prevent_default();
+                        let (new_name, number) = (name.get().trim().to_string(), phone.get().split_whitespace().collect::<String>());
+                        if new_name.is_empty() {
+                            return ctx.error.set("A person needs a name.".into());
+                        }
+                        if new_name != old_name && group().members.iter().any(|other| other.name == new_name) {
+                            return ctx.error.set(format!("{new_name} is already in this group."));
+                        }
+                        let digits = number.strip_prefix('+').unwrap_or(&number);
+                        if !number.is_empty() && !((8..=15).contains(&digits.len()) && digits.chars().all(|c| c.is_ascii_digit())) {
+                            return ctx.error.set("A MobilePay number is 8 digits, for example 12 34 56 78.".into());
+                        }
+                        let row = json!({ "name": new_name, "phone": Some(&number).filter(|n| !n.is_empty()) }).to_string();
+                        let member_id = member_id.clone();
+                        ctx.save(async move { update("members", &member_id, &row).await }, |_| {});
+                    };
+                    let remove_person = move |_| {
+                        let question = if myself { "Leave this group? You will no longer see it.".to_string() } else { format!("Remove {shown_name} from this group?") };
+                        if confirm(&question) {
+                            let args = json!({ "mid": leaving }).to_string();
+                            let gone = leaving.clone();
+                            ctx.save(async move { rpc("remove_member", &args).await }, move |_| {
+                                if myself {
+                                    return go("");
+                                }
+                                split.update(|s| s.retain(|x| *x != gone));
+                                if paid_by.get_untracked() == gone {
+                                    paid_by.set(my_member.get_value());
+                                }
+                            });
+                        }
+                    };
+                    view! {
+                        <form class="inline person" on:submit=save>
+                            <input bind:value=name aria-label="Name" />
+                            <input bind:value=phone inputmode="tel" placeholder="MobilePay number" aria-label=format!("{}'s MobilePay number", m.name) />
+                            <button type="submit" class="quiet" disabled=move || ctx.busy.get()>"Save"</button>
+                            {removable.then(|| view! {
+                                <button type="button" class="quiet" on:click=remove_person>{if myself { "Leave" } else { "Remove" }}</button>
+                            })}
+                        </form>
+                    }
+                }).collect_view()}
+                <form class="inline" on:submit=add_member>
+                    <input bind:value=new_member placeholder="Add a person" aria-label="Add a person" />
+                    <button type="submit">"Add"</button>
+                </form>
+            </details>
+        })}
 
         {shared.then(|| view! {
             <details class="card">

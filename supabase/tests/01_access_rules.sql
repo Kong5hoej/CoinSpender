@@ -1,5 +1,6 @@
 -- Access-rule tests. Run on a throwaway Postgres, in this order:
---   00_local_auth_stub.sql, ../schema.sql, ../schema_2_monthly_payments.sql, this file.
+--   00_local_auth_stub.sql, ../schema.sql, ../schema_2_monthly_payments.sql,
+--   ../schema_3_editing_budgets_people.sql, this file.
 -- Any failed check raises an error; reaching the last line means everything passed.
 
 insert into auth.users values
@@ -61,6 +62,11 @@ do $$ begin
     'outsider cannot add expenses';
   assert pg_temp.refused('delete from expenses'), 'outsider cannot delete expenses';
   assert pg_temp.refused('delete from groups'), 'outsider cannot delete groups';
+  assert pg_temp.refused('update expenses set ore = 1'), 'outsider cannot edit expenses';
+  assert pg_temp.refused($q$update members set name = 'x'$q$), 'outsider cannot rename people';
+  assert pg_temp.refused(format('select remove_member(%L)', (select id from ids where key = 'ben'))), 'outsider cannot remove people';
+  assert pg_temp.refused(format($q$insert into budgets (group_id, category, ore) values (%L, 'Groceries', 1)$q$,
+    (select id from ids where key = 'flat'))), 'outsider cannot set budgets';
   assert pg_temp.refused(format($q$insert into members (group_id, name, user_id) values (%L, 'Carl', auth.uid())$q$,
     (select id from ids where key = 'flat'))), 'outsider cannot add himself as a member';
   assert pg_temp.refused(format('select new_invite_code(%L)', (select id from ids where key = 'flat'))), 'outsider cannot replace the invite';
@@ -88,13 +94,41 @@ do $$ declare info json; begin
     (select id from ids where key = 'flat'), '00000000-0000-0000-0000-00000000000c')), 'a member cannot link someone else''s account';
   insert into members (group_id, name) values ((select id from ids where key = 'flat'), 'Dorte');
   assert (select count(*) from members) = 3, 'a member can add a person without an account';
+
+  -- Editing: the amount and an uneven split, but not which group it is in or what kind of entry it is.
+  update expenses set ore = 45000, weights = array[2, 1] where title = 'Netto';
+  assert (select ore from expenses where title = 'Netto') = 45000, 'a member can edit an expense';
+  assert pg_temp.refused('update expenses set weights = array[1]'), 'weights must match the people in the split';
+  assert pg_temp.refused('update expenses set weights = array[0, 0]'), 'weights cannot all be zero';
+  assert pg_temp.refused('update expenses set settlement = true'), 'an expense cannot be turned into a repayment';
+  assert pg_temp.refused(format('update expenses set group_id = %L', (select id from ids where key = 'annas_personal'))),
+    'an expense cannot be moved to another group';
+
+  -- People: rename, add a MobilePay number, remove someone who is in no expenses.
+  update members set name = 'Dorte H', phone = '+4512345678' where name = 'Dorte';
+  assert (select count(*) from members where name = 'Dorte H' and phone = '+4512345678') = 1, 'a member can rename a person';
+  assert pg_temp.refused($q$update members set phone = 'call me'$q$), 'a phone number must be digits';
+  assert pg_temp.refused($q$update members set name = 'Anna'$q$), 'two people cannot share a name';
+  insert into members (group_id, name) values ((select id from ids where key = 'flat'), 'Emil');
+  perform remove_member((select id from members where name = 'Emil'));
+  assert (select count(*) from members) = 3, 'a person in no expenses is removed for good';
+  assert pg_temp.refused(format('select remove_member(%L)', (select id from ids where key = 'anna'))),
+    'the creator cannot be removed';
+
+  -- Budgets.
+  insert into budgets (group_id, category, ore) values ((select id from ids where key = 'flat'), 'Groceries', 300000);
+  update budgets set ore = 350000;
+  assert (select ore from budgets) = 350000, 'a member can set and change a budget';
+  assert pg_temp.refused($q$update budgets set category = 'Dining'$q$), 'only a budget''s amount can be changed';
+  assert pg_temp.refused(format($q$insert into budgets (group_id, category, ore) values (%L, 'Groceries', 1)$q$,
+    (select id from ids where key = 'flat'))), 'one budget per category';
 end $$;
 
 -- Monthly payments: Ben adds rent that started on 31 January 2024. Every month since is recorded
 -- exactly once, and a shorter month uses its last day.
-insert into recurring (group_id, title, ore, category, day, next_due, paid_by, split)
+insert into recurring (group_id, title, ore, category, day, next_due, paid_by, split, weights)
   select (select id from ids where key = 'flat'), 'Rent', 800000, 'Housing', 31, '2024-01-31',
-         (select id from ids where key = 'anna'), array[(select id from ids where key = 'anna'), (select id from ids where key = 'ben')];
+         (select id from ids where key = 'anna'), array[(select id from ids where key = 'anna'), (select id from ids where key = 'ben')], array[3, 2];
 select post_recurring();
 do $$ declare n bigint; begin
   n := (select count(*) from expenses where title = 'Rent');
@@ -105,6 +139,9 @@ do $$ declare n bigint; begin
     'the next payment is within a month';
   perform post_recurring();
   assert (select count(*) from expenses where title = 'Rent') = n, 'running it again records nothing twice';
+  assert (select count(*) from expenses where title = 'Rent' and weights = array[3, 2]::bigint[]) = n, 'each recorded payment keeps the uneven split';
+  update recurring set ore = 850000;
+  assert (select ore from recurring) = 850000, 'a member can change a monthly payment';
 end $$;
 
 -- Ben replaces the link. Carl holds the old one: it is dead. The new one works.
@@ -112,6 +149,10 @@ insert into ids select 'new_code', new_invite_code((select id from ids where key
 select pg_temp.act_as('carl');
 do $$ begin
   assert (select count(*) from recurring) = 0, 'outsider sees no monthly payments';
+  assert (select count(*) from budgets) = 0, 'outsider sees no budgets';
+  assert pg_temp.refused('update recurring set ore = 1'), 'outsider cannot change monthly payments';
+  assert pg_temp.refused('update budgets set ore = 1'), 'outsider cannot change budgets';
+  assert pg_temp.refused('delete from budgets'), 'outsider cannot remove budgets';
   assert pg_temp.refused(format($q$insert into recurring (group_id, title, ore, category, day, next_due, paid_by, split)
     values (%L, 'x', 1, 'Other', 1, current_date, %L, array[%L::uuid])$q$,
     (select id from ids where key = 'flat'), (select id from ids where key = 'anna'), (select id from ids where key = 'anna'))),
@@ -123,6 +164,24 @@ do $$ begin
     'cannot join under a name that is taken';
   perform join_group((select id from ids where key = 'new_code'), null, 'Carl');
   assert (select count(*) from members) = 4, 'the new link lets Carl in as a new person';
+  assert pg_temp.refused(format('select remove_member(%L)', (select id from ids where key = 'ben'))),
+    'only Ben or the creator can remove Ben';
+  perform remove_member((select id from members where name = 'Carl'));
+  assert (select count(*) from groups) = 0, 'Carl left and is outside again';
+end $$;
+
+-- Ben leaves. He is in recorded expenses, so his name stays for the balances; only his access goes.
+select pg_temp.act_as('ben');
+select remove_member((select id from ids where key = 'ben'));
+do $$ begin
+  assert (select count(*) from groups) = 0, 'Ben no longer sees the household';
+end $$;
+select pg_temp.act_as('anna');
+do $$ begin
+  assert (select count(*) from members where group_id = (select id from ids where key = 'flat')) = 3, 'Carl is gone, Ben''s name is kept';
+  assert (select user_id is null from members where id = (select id from ids where key = 'ben')), 'Ben''s account is unlinked';
+  assert pg_temp.refused(format('select remove_member(%L)', (select id from ids where key = 'ben'))),
+    'a person without an account who is in recorded expenses cannot be removed';
 end $$;
 
 -- Signed out: nothing at all.
@@ -147,6 +206,7 @@ reset role;
 do $$ begin
   assert (select count(*) from expenses) = 0 and (select count(*) from members) = 1, 'deleting a group removes its people and expenses';
   assert (select count(*) from recurring) = 0, 'deleting a group removes its monthly payments';
+  assert (select count(*) from budgets) = 0, 'deleting a group removes its budgets';
 end $$;
 
 select 'ALL ACCESS-RULE TESTS PASSED' as result;

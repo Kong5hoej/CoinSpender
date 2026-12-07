@@ -7,7 +7,9 @@ self.addEventListener("fetch", (event) => {
   // the next person must not be served the previous person's expenses.
   if (request.method !== "GET" || !request.url.startsWith("http") || request.headers.has("authorization")) return;
   event.respondWith(
-    fetch(request)
+    // no-cache = always revalidate: glue.js keeps its URL across deploys, and a stale copy
+    // next to a fresh index.html fails the integrity check and blanks the app.
+    fetch(request, { cache: "no-cache" })
       .then((response) => {
         if (response.ok) {
           const copy = response.clone();
