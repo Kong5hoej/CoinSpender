@@ -3,6 +3,7 @@
 const SUPABASE = "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/+esm";
 const TESSERACT ="https://cdn.jsdelivr.net/npm/tesseract.js@7.0.0/dist/tesseract.esm.min.js";
 const BARCODE_FALLBACK = "https://cdn.jsdelivr.net/npm/barcode-detector@3.2.5/+esm";
+const PDFJS = "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.min.mjs";
 
 // Phone photos are huge and keep their rotation in EXIF. Drawing onto a canvas applies the
 // rotation and shrinks the image; without it OCR reads sideways text, slowly.
@@ -56,35 +57,128 @@ function flatten(canvas) {
   ctx.putImageData(image, 0, 0);
 }
 
-/** Photo in the given file input -> recognised text. Runs on the device. */
-export async function ocr(inputId) {
-  const image = await photo(inputId, 4000, 1600);
+let reader; // Promise of the text reader. Kept until camera_stop(): starting one takes seconds, and the camera reads many pictures.
+
+// Picture -> recognised text. Runs on the device.
+async function read(image) {
   flatten(image);
-  const { default: Tesseract } = await import(TESSERACT);
-  const worker = await Tesseract.createWorker("dan");
-  try {
+  reader ??= import(TESSERACT).then(async ({ default: Tesseract }) => {
+    const worker = await Tesseract.createWorker("dan");
     // Mode 6 = one block of text, read row by row. The default hunts for columns: on a receipt it
     // treats the prices as a second column and drops them or lists them apart from their labels.
     await worker.setParameters({ tessedit_pageseg_mode: "6" });
-    return (await worker.recognize(image)).data.text;
-  } finally {
-    await worker.terminate();
-  }
+    return worker;
+  });
+  return (await (await reader).recognize(image)).data.text;
 }
 
-/** Photo in the given file input -> barcode contents, or "" if none is visible. */
-export async function barcode(inputId) {
-  const image = await photo(inputId);
+// Picture -> barcode contents, or "" if none is visible.
+async function detect(image) {
   // Built into Chrome on Android; iPhones need the fallback.
   const Detector = globalThis.BarcodeDetector ?? (await import(BARCODE_FALLBACK)).BarcodeDetector;
   const codes = await new Detector().detect(image);
   return codes[0]?.rawValue ?? "";
 }
 
+/** Photo in the given file input -> recognised text. Call camera_stop() afterwards. */
+export async function ocr(inputId) {
+  return read(await photo(inputId, 4000, 1600));
+}
+
+/** Photo in the given file input -> barcode contents, or "" if none is visible. */
+export async function barcode(inputId) {
+  return detect(await photo(inputId));
+}
+
+// ---- The live camera ---------------------------------------------------------------------
+
+let stream; // The camera, while the scanner looks through it.
+let opened = 0; // Counts starts and stops, so a camera that arrives after the scanner was closed is switched off again.
+
+/** Shows the back camera in the given <video>. Throws if the person or the browser refuses. */
+export async function camera_start(videoId) {
+  camera_stop();
+  const mine = opened;
+  const camera = await navigator.mediaDevices.getUserMedia({
+    audio: false,
+    // Full HD: the small print on a receipt is unreadable in the default 640 x 480.
+    video: { facingMode: "environment", width: { ideal: 1920 }, height: { ideal: 1080 } },
+  });
+  if (mine !== opened) return camera.getTracks().forEach((track) => track.stop());
+  stream = camera;
+  const video = document.getElementById(videoId);
+  video.srcObject = stream;
+  await video.play();
+}
+
+/** Camera off and text reader shut down. Fine to call when neither is running. */
+export function camera_stop() {
+  opened++;
+  stream?.getTracks().forEach((track) => track.stop());
+  stream = undefined;
+  reader?.then((worker) => worker.terminate(), () => {});
+  reader = undefined;
+}
+
+// The camera picture a moment from now, or null when the camera is off. The pause keeps the
+// phone from checking pictures faster than anyone can aim.
+async function frame(videoId) {
+  await new Promise((done) => setTimeout(done, 250));
+  const video = document.getElementById(videoId);
+  if (!stream || !video?.videoWidth) return null;
+  const canvas = document.createElement("canvas");
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  canvas.getContext("2d").drawImage(video, 0, 0);
+  return canvas;
+}
+
+/** The barcode the camera sees right now, or "". */
+export async function frame_barcode(videoId) {
+  const image = await frame(videoId);
+  return image ? detect(image) : "";
+}
+
+/** The text the camera sees right now, or "". */
+export async function frame_text(videoId) {
+  const image = await frame(videoId);
+  return image ? read(image) : "";
+}
+
 /** Product barcode (digits only, checked by the caller) -> Open Food Facts JSON text. */
 export async function lookup(code) {
   const res = await fetch(`https://world.openfoodfacts.org/api/v2/product/${code}.json?fields=product_name,brands,quantity`);
   return res.text();
+}
+
+// A PDF stores a label and its amount as separate pieces with a position each.
+// Pieces at the same height become one line, read left to right.
+function lines(items) {
+  const pieces = items.filter((item) => item.str.trim()).map((item) => ({ text: item.str, x: item.transform[4], y: item.transform[5] }));
+  pieces.sort((a, b) => b.y - a.y);
+  const rows = [];
+  for (const piece of pieces) {
+    const row = rows.at(-1);
+    if (row && Math.abs(row[0].y - piece.y) <= 3) row.push(piece);
+    else rows.push([piece]);
+  }
+  return rows.map((row) => row.sort((a, b) => a.x - b.x).map((piece) => piece.text).join(" "));
+}
+
+/** PDF (or plain text file) in the given file input -> its text, line by line. Runs on the device; the file is not uploaded. */
+export async function pdf_text(inputId) {
+  const input = document.getElementById(inputId);
+  const file = input.files[0];
+  input.value = ""; // so picking the same file again fires "change"
+  if (file.type.startsWith("text/")) return file.text();
+  const pdfjs = await import(PDFJS);
+  pdfjs.GlobalWorkerOptions.workerSrc = PDFJS.replace("pdf.min", "pdf.worker.min");
+  const pdf = await pdfjs.getDocument({ data: await file.arrayBuffer() }).promise;
+  const text = [];
+  for (let n = 1; n <= pdf.numPages; n++) {
+    text.push(...lines((await (await pdf.getPage(n)).getTextContent()).items));
+  }
+  return text.join("\n");
 }
 
 // ---- Supabase: accounts and the database -------------------------------------------------

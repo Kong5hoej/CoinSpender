@@ -20,7 +20,8 @@
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--page); }
-main { max-width: 34rem; margin: 0 auto; padding: 1rem 1rem calc(2rem + env(safe-area-inset-bottom)); }
+/* The bottom padding keeps the last card clear of the menu. */
+main { max-width: 34rem; margin: 0 auto; padding: 1rem 1rem calc(5.5rem + env(safe-area-inset-bottom)); }
 
 h1 { font: 800 1.6rem/1.2 var(--round); letter-spacing: -.02em; margin: .25rem 0 1rem; }
 h1 small { font: 400 .9rem system-ui, sans-serif; letter-spacing: 0; }
@@ -138,3 +139,25 @@ legend { color: var(--muted); font-size: .9rem; }
 .check input { width: 1.25rem; height: 1.25rem; accent-color: var(--accent); }
 
 .banner { position: sticky; top: 0; z-index: 1; margin: 0 0 .5rem; padding: .75rem; border: 1px solid var(--bad); border-radius: .75rem; background: var(--card); }
+
+/* The menu: fixed at the bottom, within reach of a thumb. */
+.menu {
+  position: fixed; inset: auto 0 0; z-index: 2; display: flex; justify-content: center;
+  padding-bottom: env(safe-area-inset-bottom); background: var(--card); border-top: 1px solid var(--line);
+}
+.menu a {
+  flex: 1; max-width: 8.5rem; min-height: 3.5rem; display: grid; place-items: center; align-content: center;
+  color: var(--muted); text-decoration: none; font-size: .75rem; font-weight: 600;
+}
+.menu a[aria-current] { color: var(--accent); }
+.menu span { font-size: 1.25rem; }
+
+/* The scanner: the camera picture over the whole screen, the question and its buttons beneath. */
+.scanner {
+  position: fixed; inset: 0; z-index: 3; display: flex; flex-direction: column; justify-content: center; gap: .75rem;
+  padding: 1rem 1rem calc(1rem + env(safe-area-inset-bottom)); background: var(--page);
+}
+/* contain: what is on screen is exactly what gets read. */
+.scanner video { flex: 1; min-height: 0; width: 100%; object-fit: contain; border-radius: 1.25rem; background: #000; }
+.scanner p { margin: 0; font-size: 1.05rem; }
+.scanner .scan { flex-wrap: wrap; margin: 0; }

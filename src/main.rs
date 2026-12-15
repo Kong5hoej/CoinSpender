@@ -1,5 +1,6 @@
 mod model;
 mod scan;
+mod tax;
 
 use leptos::prelude::*;
 use leptos::{ev, task::spawn_local};
@@ -40,6 +41,14 @@ extern "C" {
     async fn copy(text: &str) -> Result<JsValue, JsValue>;
     fn download(name: &str, text: &str);
 
+    // The live camera: on, off, and what it sees right now as barcode digits / OCR text.
+    #[wasm_bindgen(catch)]
+    async fn camera_start(video_id: &str) -> Result<JsValue, JsValue>;
+    fn camera_stop();
+    #[wasm_bindgen(catch)]
+    async fn frame_barcode(video_id: &str) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch)]
+    async fn frame_text(video_id: &str) -> Result<JsValue, JsValue>;
     // Camera photo -> OCR text / barcode digits.
     #[wasm_bindgen(catch)]
     async fn ocr(input_id: &str) -> Result<JsValue, JsValue>;
@@ -47,6 +56,9 @@ extern "C" {
     async fn barcode(input_id: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch)]
     async fn lookup(code: &str) -> Result<JsValue, JsValue>;
+    /// The text of the PDF picked in a file input.
+    #[wasm_bindgen(catch)]
+    async fn pdf_text(input_id: &str) -> Result<JsValue, JsValue>;
 }
 
 fn message(e: JsValue) -> String {
@@ -154,7 +166,12 @@ enum Screen {
     Login,
     NewPassword,
     Join(String),
-    Group(String),
+    /// A space's page; true = arrived through "Add", so the expense form is open.
+    Group(String, bool),
+    /// Choosing the space to add a charge to.
+    Add,
+    Skat,
+    Profile,
     Home,
 }
 
@@ -170,7 +187,7 @@ fn App() -> impl IntoView {
     // Arrived from a password-reset email: already signed in by the link, and must now pick a password.
     let recovery = RwSignal::new(recovering());
 
-    // The URL hash is the route: "#<group id>" or "#join=<invite code>". It makes the phone's back
+    // The URL hash is the route: "#<group id>", "#join=<invite code>", "#add", "#add=<group id>", "#skat" or "#profile". It makes the phone's back
     // button work and lets an invite link survive the detour through the login screen.
     let hash = || window().location().hash().unwrap_or_default().trim_start_matches('#').to_string();
     let route = RwSignal::new(hash());
@@ -210,12 +227,42 @@ fn App() -> impl IntoView {
         if let Some(code) = route.strip_prefix("join=") {
             return Screen::Join(code.to_string());
         }
-        if ctx.groups.with(|gs| gs.iter().any(|g| g.id == route)) {
-            Screen::Group(route)
-        } else {
-            Screen::Home
+        match route.as_str() {
+            "skat" => return Screen::Skat,
+            "profile" => return Screen::Profile,
+            _ => {}
+        }
+        let adding = route == "add" || route.starts_with("add=");
+        let id = ctx.groups.with(|gs| {
+            let wanted = route.strip_prefix("add=").unwrap_or(&route);
+            // With a single space there is nothing to choose between.
+            let only = gs.first().filter(|_| route == "add" && gs.len() == 1);
+            gs.iter().find(|g| g.id == wanted).or(only).map(|g| g.id.clone())
+        });
+        match id {
+            Some(id) => Screen::Group(id, adding),
+            None if adding => Screen::Add,
+            None => Screen::Home,
         }
     });
+
+    // The menu, on every screen of a signed-in person.
+    let menu = move || {
+        let here = match screen.get() {
+            Screen::Home | Screen::Group(_, false) => "",
+            Screen::Add | Screen::Group(_, true) => "add",
+            Screen::Skat => "skat",
+            Screen::Profile => "profile",
+            _ => return None,
+        };
+        Some(view! {
+            <nav class="menu" aria-label="Menu">
+                {[("", "🏠", "Dashboard"), ("add", "➕", "Add"), ("skat", "🧾", "Skat"), ("profile", "👤", "Profile")].into_iter().map(|(to, ico, name)| view! {
+                    <a href=format!("#{to}") aria-current=(to == here).then_some("page")><span aria-hidden="true">{ico}</span>{name}</a>
+                }).collect_view()}
+            </nav>
+        })
+    };
 
     view! {
         <main>
@@ -225,10 +272,14 @@ fn App() -> impl IntoView {
                 Screen::Login => view! { <Login ctx joining=route.with_untracked(|r| r.starts_with("join=")) /> }.into_any(),
                 Screen::NewPassword => view! { <NewPassword ctx recovery /> }.into_any(),
                 Screen::Join(code) => view! { <Join ctx code /> }.into_any(),
-                Screen::Group(id) => view! { <GroupPage ctx id /> }.into_any(),
+                Screen::Group(id, adding) => view! { <GroupPage ctx id adding /> }.into_any(),
+                Screen::Add => view! { <Add ctx /> }.into_any(),
+                Screen::Skat => view! { <Skat ctx /> }.into_any(),
+                Screen::Profile => view! { <Profile ctx /> }.into_any(),
                 Screen::Home => view! { <Home ctx /> }.into_any(),
             }}
         </main>
+        {menu}
     }
 }
 
@@ -418,18 +469,6 @@ fn Home(ctx: Ctx) -> impl IntoView {
         });
     };
 
-    let sign_out = move |_| {
-        spawn_local(async move {
-            match logout().await {
-                Ok(_) => {
-                    ctx.user.set(None);
-                    ctx.groups.set(vec![]);
-                }
-                Err(e) => ctx.error.set(message(e)),
-            }
-        })
-    };
-
     let overview = move || ctx.groups.with(|gs| {
         let month = today()[..7].to_string();
         // Every figure on this page is the account's own share.
@@ -479,6 +518,24 @@ fn Home(ctx: Ctx) -> impl IntoView {
                 </div>
             })}
 
+            <section>
+                <h2>"Latest"</h2>
+                {if recent.is_empty() {
+                    view! { <p class="empty">"No expenses yet. Open a space to add the first one."</p> }.into_any()
+                } else {
+                    view! {
+                        <ul class="list">
+                            {recent.iter().map(|(e, group)| view! {
+                                <li class="row">
+                                    <span class="ico" aria-hidden="true">{icon(&e.category)}</span>
+                                    <span class="grow"><strong>{e.title.clone()}</strong><small>{format!("{group} · {}", short_date(&e.date))}</small></span>
+                                    <span class="num">{fmt_kr(e.ore)}</span>
+                                </li>
+                            }).collect_view()}
+                        </ul>
+                    }.into_any()
+                }}
+            </section>
             <section>
                 <h2>"Your spaces"</h2>
                 <ul class="list">
@@ -530,24 +587,6 @@ fn Home(ctx: Ctx) -> impl IntoView {
                 }}
             </section>
 
-            <section>
-                <h2>"Latest"</h2>
-                {if recent.is_empty() {
-                    view! { <p class="empty">"No expenses yet. Open a space to add the first one."</p> }.into_any()
-                } else {
-                    view! {
-                        <ul class="list">
-                            {recent.iter().map(|(e, group)| view! {
-                                <li class="row">
-                                    <span class="ico" aria-hidden="true">{icon(&e.category)}</span>
-                                    <span class="grow"><strong>{e.title.clone()}</strong><small>{format!("{group} · {}", short_date(&e.date))}</small></span>
-                                    <span class="num">{fmt_kr(e.ore)}</span>
-                                </li>
-                            }).collect_view()}
-                        </ul>
-                    }.into_any()
-                }}
-            </section>
         }
     });
 
@@ -592,7 +631,6 @@ fn Home(ctx: Ctx) -> impl IntoView {
     view! {
         <header class="top">
             <h1 class="brand"><img src="logo.svg" alt="" width="40" height="40" />"CoinSpender"</h1>
-            <button type="button" class="quiet" on:click=sign_out>"Sign out"</button>
         </header>
         {overview}
         <details class="card">
@@ -621,7 +659,6 @@ fn Home(ctx: Ctx) -> impl IntoView {
                 <button type="submit" disabled=move || ctx.busy.get()>"Create"</button>
             </form>
         </details>
-        <p class="foot">"Signed in as "{me.get_value()}</p>
     }
 }
 
@@ -702,8 +739,62 @@ fn Join(ctx: Ctx, code: String) -> impl IntoView {
 }
 
 
+/// What a scan read, put to the person as a question. Scans never record money by themselves:
+/// OCR misreads digits, so `fill` only goes into the form, and only on a yes.
+#[derive(Clone)]
+struct Scanned {
+    question: String,
+    /// Title, category, amount and date for the form. None = nothing usable was read.
+    fill: Option<(String, &'static str, Option<String>, Option<String>)>,
+}
+
+/// The scanner over the expense form.
+#[derive(Clone)]
+enum Scan {
+    Closed,
+    /// Watching the camera until it reads something.
+    Looking,
+    /// Working on a photo; the text says what.
+    Busy(&'static str),
+    Read(Scanned),
+}
+
+fn unread(question: impl Into<String>) -> Scanned {
+    Scanned { question: question.into(), fill: None }
+}
+
+fn receipt_read(receipt: scan::Receipt) -> Scanned {
+    let (store, category) = receipt.store.unwrap_or(("Receipt", "Groceries"));
+    let on = receipt.date.as_deref().map(|date| format!(" on {}", short_date(date))).unwrap_or_default();
+    let question = match receipt.total {
+        Some(total) => format!("{store}{on}. Is the total {}?", fmt_kr(total)),
+        None => format!("Couldn't find the total. Use {store}{on} and type the total yourself?"),
+    };
+    Scanned { question, fill: Some((store.into(), category, Some(receipt.total.map(fmt_amount).unwrap_or_default()), receipt.date)) }
+}
+
+async fn barcode_read(code: String) -> Scanned {
+    if code.is_empty() {
+        return unread("No barcode found in that photo. Get closer and keep it sharp.");
+    }
+    // Only product numbers go to the lookup service; a QR code can hold anything.
+    if !code.chars().all(|c| c.is_ascii_digit()) {
+        return unread(format!("That code says: {code}"));
+    }
+    match lookup(&code).await {
+        Ok(json) => match scan::product_label(&json.as_string().unwrap_or_default()) {
+            Some(product) => Scanned { question: format!("{code} is {product}. Is that the right one?"), fill: Some((product, "Groceries", None, None)) },
+            None => unread(format!("Barcode {code} isn't in Open Food Facts yet. Type a name instead.")),
+        },
+        Err(e) => {
+            leptos::logging::error!("barcode lookup: {e:?}");
+            unread("Barcode lookup failed. Check your connection and try again.")
+        }
+    }
+}
+
 #[component]
-fn GroupPage(ctx: Ctx, id: String) -> impl IntoView {
+fn GroupPage(ctx: Ctx, id: String, adding: bool) -> impl IntoView {
     let id = StoredValue::new(id);
     // Falls back to an empty group so nothing panics in the instant between deleting it and leaving the page.
     let find = move |gs: &Vec<Group>| gs.iter().find(|g| id.with_value(|id| g.id == *id)).cloned().unwrap_or_default();
@@ -948,65 +1039,118 @@ fn GroupPage(ctx: Ctx, id: String) -> impl IntoView {
         }
     };
 
-    // Scans only pre-fill the form: OCR misreads digits, so a person confirms before money is recorded.
-    let scan_receipt = move |_| {
-        status.set("Reading the receipt… the first scan downloads the Danish text reader, so give it a moment.".into());
+    let scan = RwSignal::new(Scan::Closed);
+    let kind = RwSignal::new("receipt");
+    // Counts what the scanner has been asked to do, so work that was closed or replaced knows to stop.
+    let run = StoredValue::new(0u32);
+    // Leaving the page with the scanner open must not leave the camera on.
+    on_cleanup(camera_stop);
+
+    let close = move || {
+        run.update_value(|run| *run += 1);
+        camera_stop();
+        scan.set(Scan::Closed);
+    };
+    let show = move |read: Scanned| {
+        camera_stop();
+        scan.set(Scan::Read(read));
+    };
+
+    // Opens the camera and keeps looking until a "receipt" or a "barcode" has been read.
+    let look = move |what: &'static str| {
+        run.update_value(|run| *run += 1);
+        let mine = run.get_value();
+        kind.set(what);
+        scan.set(Scan::Looking);
         spawn_local(async move {
-            let message = match ocr("receipt-photo").await {
-                Ok(text) => {
-                    let receipt = scan::parse_receipt(&text.as_string().unwrap_or_default(), &today());
-                    let (store, kind) = receipt.store.unwrap_or(("Receipt", "Groceries"));
-                    title.set(store.into());
-                    category.set(kind.into());
-                    amount.set(receipt.total.map(fmt_amount).unwrap_or_default());
-                    let on = receipt.date.map(|d| {
-                        let on = format!(" on {}", short_date(&d));
-                        date.set(d);
-                        on
-                    });
-                    match receipt.total {
-                        Some(total) => format!("Read {store}, {}{}. Check it against the receipt, then tap Add expense.", fmt_kr(total), on.unwrap_or_default()),
-                        None => "Couldn't find the total on that photo. Type it in below.".into(),
+            // False once this scan is closed, restarted or done, or the page is gone.
+            let looking = move || run.try_get_value() == Some(mine) && scan.try_with_untracked(|scan| matches!(scan, Scan::Looking)) == Some(true);
+            if let Err(e) = camera_start("scan-video").await {
+                leptos::logging::error!("camera: {e:?}");
+                if looking() {
+                    show(unread("Couldn't open the camera. Allow the camera for this page and scan again, or take a photo instead."));
+                }
+                return;
+            }
+            let mut last_total = None;
+            while looking() {
+                let read = if what == "barcode" {
+                    match frame_barcode("scan-video").await.map(|code| code.as_string().unwrap_or_default()) {
+                        Ok(code) if code.is_empty() => None,
+                        Ok(code) => Some(barcode_read(code).await),
+                        Err(e) => {
+                            leptos::logging::error!("barcode scan: {e:?}");
+                            Some(unread("Couldn't look for barcodes. Check your connection and scan again, or take a photo instead."))
+                        }
                     }
+                } else {
+                    match frame_text("scan-video").await {
+                        Ok(text) => {
+                            let receipt = scan::parse_receipt(&text.as_string().unwrap_or_default(), &today());
+                            // The same total twice in a row: a blurred or half-visible receipt rarely misreads the same way twice.
+                            let steady = receipt.total.is_some() && receipt.total == last_total;
+                            last_total = receipt.total;
+                            steady.then(|| receipt_read(receipt))
+                        }
+                        Err(e) => {
+                            leptos::logging::error!("receipt scan: {e:?}");
+                            Some(unread("Couldn't read from the camera. Check your connection and scan again, or take a photo instead."))
+                        }
+                    }
+                };
+                if let Some(read) = read.filter(|_| looking()) {
+                    show(read);
                 }
-                Err(e) => {
-                    leptos::logging::error!("receipt scan: {e:?}");
-                    "Couldn't read that photo. Check your connection, then try again with the receipt flat and well lit.".into()
-                }
-            };
-            status.set(message);
+            }
         });
     };
 
-    let scan_barcode = move |_| {
-        status.set("Looking for a barcode…".into());
+    // A photo instead of the live camera: sharper, so better for a long receipt.
+    let photo = move |_| {
+        run.update_value(|run| *run += 1);
+        let (mine, what) = (run.get_value(), kind.get_untracked());
+        camera_stop();
+        scan.set(Scan::Busy(if what == "barcode" { "Looking for a barcode…" } else { "Reading the receipt…" }));
         spawn_local(async move {
-            let found = async {
-                let code = barcode("barcode-photo").await?.as_string().unwrap_or_default();
-                // Only product numbers go to the lookup service; a QR code can hold anything.
-                if code.is_empty() || !code.chars().all(|c| c.is_ascii_digit()) {
-                    return Ok((code, None));
+            let read = if what == "barcode" {
+                match barcode("scan-photo").await {
+                    Ok(code) => barcode_read(code.as_string().unwrap_or_default()).await,
+                    Err(e) => {
+                        leptos::logging::error!("barcode scan: {e:?}");
+                        unread("Couldn't look for a barcode in that photo. Check your connection and try again.")
+                    }
                 }
-                let json = lookup(&code).await?.as_string().unwrap_or_default();
-                Ok::<_, JsValue>((code, scan::product_label(&json)))
+            } else {
+                match ocr("scan-photo").await {
+                    Ok(text) => receipt_read(scan::parse_receipt(&text.as_string().unwrap_or_default(), &today())),
+                    Err(e) => {
+                        leptos::logging::error!("receipt scan: {e:?}");
+                        unread("Couldn't read that photo. Check your connection, then try again with the receipt flat and well lit.")
+                    }
+                }
             };
-            status.set(match found.await {
-                Ok((code, Some(product))) => {
-                    title.set(product.clone());
-                    category.set("Groceries".into());
-                    format!("{code} is {product}. Enter the price to add it.")
-                }
-                Ok((code, None)) if code.is_empty() => "No barcode found in that photo. Get closer and keep it sharp.".into(),
-                Ok((code, None)) if code.chars().all(|c| c.is_ascii_digit()) => {
-                    format!("Barcode {code} isn't in Open Food Facts yet. Type a name instead.")
-                }
-                Ok((code, None)) => format!("That code says: {code}"),
-                Err(e) => {
-                    leptos::logging::error!("barcode scan: {e:?}");
-                    "Barcode lookup failed. Check your connection and try again.".into()
-                }
-            });
+            // Closed while the photo was being read: say nothing.
+            if run.try_get_value() == Some(mine) {
+                show(read);
+            }
         });
+    };
+
+    // The person said yes: what was read goes into the form, for them to add.
+    let accept = move |_| {
+        if let Scan::Read(Scanned { fill: Some((what, sort, total, day)), .. }) = scan.get_untracked() {
+            let priced = total.as_ref().is_some_and(|total| !total.is_empty());
+            status.set(if priced { "Filled in from the scan. Check the rest, then tap Add expense." } else { "Filled in from the scan. Enter the amount to add it." }.into());
+            title.set(what);
+            category.set(sort.into());
+            if let Some(total) = total {
+                amount.set(total);
+            }
+            if let Some(day) = day {
+                date.set(day);
+            }
+        }
+        close();
     };
 
     view! {
@@ -1031,16 +1175,12 @@ fn GroupPage(ctx: Ctx, id: String) -> impl IntoView {
             }
         }}
 
-        <details class="add" node_ref=sheet>
+        <details class="add" node_ref=sheet open=adding>
             <summary>{move || if editing.with(Option::is_some) { "Change entry" } else { "Add expense" }}</summary>
             <form on:submit=add>
                 <div class="scan">
-                    <label class="btn">"Scan receipt"
-                        <input id="receipt-photo" type="file" accept="image/*" capture="environment" on:change=scan_receipt />
-                    </label>
-                    <label class="btn">"Scan barcode"
-                        <input id="barcode-photo" type="file" accept="image/*" capture="environment" on:change=scan_barcode />
-                    </label>
+                    <button type="button" class="btn" on:click=move |_| look("receipt")>"Scan receipt"</button>
+                    <button type="button" class="btn" on:click=move |_| look("barcode")>"Scan barcode"</button>
                 </div>
                 <p role="status">{move || status.get()}</p>
                 <label>"What"<input bind:value=title placeholder="Netto, rent, pizza…" /></label>
@@ -1126,6 +1266,26 @@ fn GroupPage(ctx: Ctx, id: String) -> impl IntoView {
                 <button type="button" class="quiet wide" hidden=move || editing.with(Option::is_none) on:click=move |_| clear()>"Cancel"</button>
             </form>
         </details>
+
+        // The video is always in the page, so the camera has somewhere to show the moment it opens.
+        <div class="scanner" role="dialog" aria-label="Scanner" hidden=move || scan.with(|scan| matches!(scan, Scan::Closed))>
+            <video id="scan-video" playsinline muted hidden=move || scan.with(|scan| !matches!(scan, Scan::Looking))></video>
+            <p role="status">{move || match scan.get() {
+                Scan::Closed => String::new(),
+                Scan::Looking if kind.get() == "barcode" => "Point the camera at the barcode. It is read by itself.".into(),
+                Scan::Looking => "Hold the whole receipt flat in the picture and keep still. It is read by itself; the first time takes a moment longer.".into(),
+                Scan::Busy(doing) => doing.into(),
+                Scan::Read(read) => read.question,
+            }}</p>
+            <div class="scan">
+                <button type="button" hidden=move || scan.with(|scan| !matches!(scan, Scan::Read(Scanned { fill: Some(_), .. }))) on:click=accept>"Yes"</button>
+                <button type="button" class="quiet" hidden=move || scan.with(|scan| !matches!(scan, Scan::Read(_))) on:click=move |_| look(kind.get_untracked())>"Scan again"</button>
+                <label class="btn" hidden=move || scan.with(|scan| !matches!(scan, Scan::Looking | Scan::Read(Scanned { fill: None, .. })))>"Take a photo instead"
+                    <input id="scan-photo" type="file" accept="image/*" capture="environment" on:change=photo />
+                </label>
+                <button type="button" class="quiet" on:click=move |_| close()>"Close"</button>
+            </div>
+        </div>
 
         {shared.then(|| view! {
             <section>
@@ -1364,5 +1524,230 @@ fn GroupPage(ctx: Ctx, id: String) -> impl IntoView {
         })}
 
         {(shared && creator).then(|| view! { <button type="button" class="danger" on:click=delete_group>"Delete this group"</button> })}
+    }
+}
+
+#[component]
+fn Add(ctx: Ctx) -> impl IntoView {
+    view! {
+        <h1>"Add a charge"</h1>
+        <section>
+            <h2>"Which space?"</h2>
+            <ul class="list">
+                {move || ctx.groups.with(|gs| gs.iter().map(|g| view! {
+                    <li><a class="row" href=format!("#add={}", g.id)>
+                        <span class="ico" aria-hidden="true">{g.kind.icon()}</span>
+                        <span class="grow"><strong>{g.name.clone()}</strong><small>{g.kind.label()}</small></span>
+                    </a></li>
+                }).collect_view())}
+            </ul>
+        </section>
+    }
+}
+
+#[component]
+fn Profile(ctx: Ctx) -> impl IntoView {
+    let name = ctx.user.get_untracked().map(|u| u.name).unwrap_or_default();
+    let password = RwSignal::new(String::new());
+    let status = RwSignal::new("");
+
+    let change = move |ev: ev::SubmitEvent| {
+        ev.prevent_default();
+        let new = password.get();
+        if new.chars().count() < 8 {
+            return ctx.error.set("Pick a password of at least 8 characters.".into());
+        }
+        ctx.save(async move { set_password(&new).await }, move |_| {
+            password.set(String::new());
+            status.set("Password changed.");
+        });
+    };
+
+    let sign_out = move |_| {
+        spawn_local(async move {
+            match logout().await {
+                Ok(_) => {
+                    // The next person to sign in starts on the dashboard, not here.
+                    go("");
+                    ctx.user.set(None);
+                    ctx.groups.set(vec![]);
+                }
+                Err(e) => ctx.error.set(message(e)),
+            }
+        })
+    };
+
+    view! {
+        <h1>"Profile"</h1>
+        <section>
+            <p class="label">"Signed in as"</p>
+            <p class="stat">{name}</p>
+        </section>
+        <form on:submit=change>
+            <h2>"Change password"</h2>
+            <label>"New password"<input type="password" bind:value=password minlength="8" autocomplete="new-password" /></label>
+            <button type="submit" disabled=move || ctx.busy.get()>"Save password"</button>
+            <p role="status">{move || status.get()}</p>
+        </form>
+        <button type="button" class="quiet wide" on:click=sign_out>"Sign out"</button>
+    }
+}
+
+#[component]
+fn Skat(ctx: Ctx) -> impl IntoView {
+    // Tax figures stay on this device, under the account's own key: on a shared phone the next person does not see them.
+    let key = StoredValue::new(format!("skat:{}", ctx.user.get_untracked().map(|u| u.id).unwrap_or_default()));
+    let saved = storage().and_then(|s| key.with_value(|key| s.get_item(key).ok().flatten()));
+    // Everything typed on this page, by field name, as typed.
+    let form = RwSignal::new(saved.and_then(|json| serde_json::from_str::<HashMap<String, String>>(&json).ok()).unwrap_or_default());
+    Effect::new(move |_| {
+        let json = form.with(|f| serde_json::to_string(f).unwrap_or_default());
+        if let Some(storage) = storage() {
+            let _ = key.with_value(|key| storage.set_item(key, &json));
+        }
+    });
+    let status = RwSignal::new(String::new());
+
+    let typed = move |name: &str| form.with(|f| f.get(name).cloned().unwrap_or_default());
+    let ore = move |name: &str| parse_ore(&typed(name)).unwrap_or(0);
+    let set = move |name: &str, value: String| form.update(|f| { f.insert(name.into(), value); });
+    let field = move |name: &'static str, label: &'static str, hint: &'static str| view! {
+        <label>{label}
+            <input inputmode="decimal" placeholder=hint prop:value=move || typed(name) on:input=move |ev| set(name, event_target_value(&ev)) />
+        </label>
+    };
+
+    let year = move || Some(typed("year")).filter(|y| !y.is_empty()).unwrap_or_else(|| today()[..4].to_string());
+    let rates = move || tax::rates(&year());
+    let forskud = move || tax::Forskud {
+        pay: ore("pay"), other: ore("other"), interest_in: ore("interest_in"), interest_out: ore("interest_out"),
+        commute: ore("commute"), union: ore("union"), akasse: ore("akasse"), other_deductions: ore("other_deductions"),
+        kommune: ore("kommune"), kirke: ore("kirke"),
+    };
+    // The months the payslip figures cover; December when nothing is chosen.
+    let months = move || typed("months").parse::<i64>().unwrap_or(12);
+    // Without pay and a kommuneskat there is nothing to calculate.
+    let ready = move || ore("pay") > 0 && ore("kommune") > 0;
+
+    // An import only fills in the form: the person checks the figures against Skat's before trusting the result.
+    let import = move |_| {
+        status.set("Reading the file…".into());
+        spawn_local(async move {
+            status.set(match pdf_text("forskud-file").await {
+                Ok(text) => {
+                    let found = tax::read_forskud(&text.as_string().unwrap_or_default());
+                    for (name, _, value) in &found {
+                        set(name, fmt_amount(*value));
+                    }
+                    if found.is_empty() {
+                        "Couldn't find any figures in that file. Type them in below.".into()
+                    } else {
+                        let read: Vec<String> = found.iter().map(|(_, name, value)| format!("{name} {}", fmt_amount(*value))).collect();
+                        format!("Read {}. Check each figure against Skat's, and fill in the rest by hand.", read.join(", "))
+                    }
+                }
+                Err(e) => {
+                    leptos::logging::error!("forskudsopgørelse import: {e:?}");
+                    "Couldn't read that file. Save the forskudsopgørelse as a PDF and try again, or type the figures in below.".into()
+                }
+            });
+        });
+    };
+
+    view! {
+        <h1>"Skat"<small>"An estimate from the figures you give it. They stay on this phone."</small></h1>
+
+        <section>
+            <h2>"Your forskudsopgørelse"</h2>
+            <p>"On skat.dk, open your forskudsopgørelse, print it and choose “Save as PDF”. Then pick the file here, or type the figures in."</p>
+            <div class="scan">
+                <label class="btn">"Import from Skat (PDF)"
+                    <input id="forskud-file" type="file" accept="application/pdf,text/plain" on:change=import />
+                </label>
+            </div>
+            <p role="status">{move || status.get()}</p>
+            <label>"Year"
+                <select on:change=move |ev| set("year", event_target_value(&ev))>
+                    {tax::RATES.iter().map(|r| view! { <option prop:selected=move || rates().year == r.year>{r.year}</option> }).collect_view()}
+                </select>
+            </label>
+            {field("pay", "Pay for the year, before AM-bidrag (felt 201)", "450.000")}
+            {field("other", "Income without AM-bidrag: pension, dagpenge, SU", "0")}
+            <div class="row">
+                <span class="grow">{field("kommune", "Kommuneskat, %", "25,1")}</span>
+                <span class="grow">{field("kirke", "Kirkeskat, %", "0")}</span>
+            </div>
+            {field("commute", "Kørselsfradrag (felt 417)", "0")}
+            {field("union", "Fagforening (felt 458)", "0")}
+            {field("akasse", "A-kasse (felt 439)", "0")}
+            {field("interest_out", "Interest paid (felt 481, 483, 489)", "0")}
+            {field("interest_in", "Interest earned", "0")}
+            {field("other_deductions", "Other deductions", "0")}
+        </section>
+
+        <section>
+            <h2>{move || format!("Tax for {}", rates().year)}</h2>
+            {move || if ready() {
+                let t = tax::tax(rates(), &forskud());
+                view! {
+                    <ul class="list">
+                        <li class="row"><span>"AM-bidrag"</span><span class="num">{fmt_kr(t.am)}</span></li>
+                        <li class="row"><span>"Income tax (A-skat)"</span><span class="num">{fmt_kr(t.income)}</span></li>
+                        <li class="row"><strong>"In total"</strong><span class="num">{fmt_kr(t.am + t.income)}</span></li>
+                    </ul>
+                    <p><small>"Compare with the tax on your forskudsopgørelse. If they are far apart, something on it is not covered here."</small></p>
+                }.into_any()
+            } else {
+                view! { <p class="empty">"Fill in your pay and kommuneskat to see the tax."</p> }.into_any()
+            }}
+        </section>
+
+        <section>
+            <h2>"Tidlig årsopgørelse"</h2>
+            <p>"From your latest payslip: the totals for the year so far."</p>
+            {field("paid_pay", "Pay so far, before AM-bidrag", "0")}
+            {field("paid_tax", "A-skat withheld so far", "0")}
+            <label>"The payslip is for"
+                <select on:change=move |ev| set("months", event_target_value(&ev))>
+                    {(1..=12i64).map(|n| view! { <option value=n prop:selected=move || months() == n>{MONTHS[n as usize - 1]}</option> }).collect_view()}
+                </select>
+            </label>
+            {move || (ready() && ore("paid_pay") > 0).then(|| {
+                let whole = tax::Forskud { pay: tax::full_year(ore("paid_pay"), months()), ..forskud() };
+                let owed = tax::tax(rates(), &whole).income - tax::full_year(ore("paid_tax"), months());
+                let (label, class, advice) = if owed > 0 {
+                    ("You owe about", "stat neg", format!("Pay it on skat.dk by 31 December {} and no interest is added.", rates().year))
+                } else {
+                    ("You get back about", "stat pos", "Skat pays it out when the årsopgørelse is ready in the spring.".to_string())
+                };
+                view! {
+                    <p class="label">{label}</p>
+                    <p class=class>{fmt_kr(owed.abs())}</p>
+                    <p><small>{advice}</small></p>
+                }
+            })}
+        </section>
+
+        <section>
+            <h2>"Ways to improve it"</h2>
+            <div class="row">
+                <span class="grow">{field("km", "Km to work and back, a day", "0")}</span>
+                <span class="grow">{field("days", "Days a year you drive", "216")}</span>
+            </div>
+            {move || if ready() {
+                let on_track = tax::full_year(ore("paid_pay"), months());
+                // Left empty, the days are the 216 shown in the box: a full-time year.
+                let days = Some(ore("days") / 100).filter(|days| *days > 0).unwrap_or(216);
+                let drive = tax::commute(rates(), ore("km") / 100, days);
+                let tips = tax::advice(rates(), &forskud(), on_track, drive);
+                if tips.is_empty() {
+                    view! { <p class="empty">"Nothing to change, from what is filled in here."</p> }.into_any()
+                } else {
+                    view! { <ul class="list">{tips.into_iter().map(|tip| view! { <li>{tip}</li> }).collect_view()}</ul> }.into_any()
+                }
+            } else {
+                view! { <p class="empty">"Fill in your pay and kommuneskat first."</p> }.into_any()
+            }}
+        </section>
     }
 }

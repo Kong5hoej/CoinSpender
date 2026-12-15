@@ -18,7 +18,7 @@ Written in Rust ([Leptos](https://leptos.dev)), compiled to WebAssembly, and ins
 ```sh
 rustup target add wasm32-unknown-unknown   # once
 trunk serve                                # http://127.0.0.1:8080, rebuilds on save
-cargo test                                 # money maths and receipt parsing
+cargo test                                 # money maths, tax and receipt parsing
 ```
 
 [Trunk](https://trunkrs.dev) is the build tool. If `trunk serve` fails with "Access denied", the repo is inside a OneDrive folder and OneDrive is locking the output: move the repo out of OneDrive, or add `--dist <a folder outside OneDrive>`.
@@ -54,6 +54,23 @@ The camera features need the `https://` address; they will not work from a plain
 - **Search** the expenses of a space by store, category, payer, date or month name. **Save as CSV** gives a file that opens in Excel.
 - **The year, month by month**, on the overview: one row per category with a column per month.
 
+## The menu
+
+Four entries at the bottom of every screen: **Dashboard** (the overview, with the latest entries at the top), **Add** (pick a space and its expense form opens; with only one space it opens at once), **Skat** and **Profile** (your name, a new password, sign out).
+
+## Skat
+
+An estimate of a wage earner's Danish income tax, from figures you give it. Nothing is fetched from Skat: there is no way for a private app to read TastSelv.
+
+- **Your forskudsopgørelse.** Type the figures in, or on skat.dk open the forskudsopgørelse, print it, choose "Save as PDF" and pick that file under **Import from Skat**. The import only fills in the form: check each figure. It looks for Skat's field numbers (201, 417, 439, 458, 481, 483, 489) and a few names. It has been tried on a stand-in PDF, not on a real forskudsopgørelse; if yours reads wrong, adjust `FIELDS` in `src/tax.rs`.
+- **Tax for the year.** AM-bidrag and income tax. Compare it with the tax printed on the forskudsopgørelse.
+- **Tidlig årsopgørelse.** Give the year-to-date pay and A-skat from the latest payslip and the month it is for. Both are stretched to twelve months, so a bonus early in the year overstates the result. It shows roughly what you owe or get back.
+- **Ways to improve it.** Pay that is heading somewhere else than the forskudsopgørelse says, a commute worth more kørselsfradrag than is entered, no fagforening, a-kasse or interest entered, and income above the mellemskat limit.
+
+The figures are kept on the phone only, per account, and are not sent anywhere. The PDF is read on the phone.
+
+Not covered: a spouse's unused allowances, shares, own business, property, deductible pension payments, and the extra allowances for seniors and single parents. The rates for each year are in `RATES` in `src/tax.rs` (2026 and 2027, from Skatteministeriet's tables as of December 2026). Add a year there when it is published.
+
 ## Monthly payments
 
 For rent, subscriptions and the like: add the expense once, tick **Repeat every month**, and pick the date of the first payment. From then on it is recorded as an ordinary expense on that day each month (the last day, in a month too short to have it), the next time anyone in the group opens the app. Stopping one keeps what is already recorded, and so does changing one: a new amount applies from the next payment.
@@ -70,8 +87,9 @@ There is no link to the bank or to Betalingsservice. Betalingsservice has no way
 | `logo.svg`, `icon.png` | The logo. `icon.png` is the same drawing with square corners, for the home screen. |
 | `src/model.rs` | Groups, expenses, splitting, who-pays-whom, currency conversion, search, CSV. Amounts are whole øre, never floats. |
 | `src/scan.rs` | Finds the store, total and date in receipt text; reads the product lookup answer. Add stores to `STORES` here. |
-| `src/main.rs` | The screens: the overview, a group's page, sign-in and joining. |
-| `src/glue.js` | The only JavaScript: the Supabase client, camera photo to text ([Tesseract.js](https://github.com/naptha/tesseract.js), Danish; the photo is first evened out so shadows do not hide the print) and to a barcode number. |
+| `src/tax.rs` | Income tax for a year, the advice on a forskudsopgørelse, and finding the figures in one saved from skat.dk. |
+| `src/main.rs` | The screens: the overview, a group's page, the menu, Skat, the profile, sign-in and joining. |
+| `src/glue.js` | The only JavaScript: the Supabase client, the live camera or a photo to text ([Tesseract.js](https://github.com/naptha/tesseract.js), Danish; the photo is first evened out so shadows do not hide the print) and to a barcode number, and PDF to text ([PDF.js](https://mozilla.github.io/pdf.js/)). |
 | `build.rs` | Copies the two Supabase values from `.env` into the app at build time. |
 | `sw.js`, `manifest.json` | Make the app installable. |
 
@@ -79,5 +97,6 @@ There is no link to the bank or to Betalingsservice. Betalingsservice has no way
 
 - **It needs a connection.** The app opens offline, but loading and saving go to Supabase.
 - **Other people's changes appear when you come back to the app** or change something yourself, not instantly.
-- **Receipt scanning runs on the phone.** The photo is not uploaded. A scan fills in the form and you confirm it, because text recognition does misread digits.
+- **Scanning is live.** "Scan receipt" and "Scan barcode" open the camera and read by themselves, with no photo to take. A receipt counts as read when the same total comes out twice in a row. The app then asks whether the product or the total is right; only a yes puts it in the form, and you still tap Add expense, because text recognition does misread digits. "Take a photo instead" is there for a long receipt (a photo is sharper than the live picture) or when the camera is refused.
+- **Receipt scanning runs on the phone.** Neither the camera picture nor a photo is uploaded.
 - **Barcode lookup** sends the barcode number to [Open Food Facts](https://world.openfoodfacts.org), a free product database. It knows the product, not the price.
