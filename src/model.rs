@@ -103,6 +103,131 @@ pub struct Group {
     pub budgets: Vec<Budget>,
 }
 
+/// A job paid by the hour, with the work logged on it. Private to the account (supabase/schema_4_jobs.sql).
+#[derive(Clone, Default, Deserialize)]
+pub struct Job {
+    pub id: String,
+    pub name: String,
+    /// Pay for one hour, in øre.
+    pub hourly_ore: i64,
+    /// The day of the month a pay period starts: 1 = calendar months, 21 = from the 21st to the 20th.
+    pub period_day: u8,
+    /// The employer wants the monthly timesheet (timesheet.rs). The three below go in its heading.
+    pub timesheet: bool,
+    pub sheet_name: String,
+    pub sheet_number: String,
+    pub sheet_dept: String,
+    pub shifts: Vec<Shift>,
+}
+
+/// One stretch of work on a job.
+#[derive(Clone, Default, Deserialize)]
+pub struct Shift {
+    pub id: String,
+    /// yyyy-mm-dd, the day it started.
+    pub date: String,
+    /// Minutes after midnight. An end at or before the start is on the next day (a night shift).
+    pub start_min: i64,
+    pub end_min: i64,
+    /// Unpaid break, in minutes.
+    pub break_min: i64,
+}
+
+impl Shift {
+    /// The end counted from the midnight before the start, so a night shift ends past 1440.
+    pub fn end(&self) -> i64 {
+        if self.end_min > self.start_min { self.end_min } else { self.end_min + 1440 }
+    }
+
+    /// Paid minutes: start to end, less the break.
+    pub fn minutes(&self) -> i64 {
+        (self.end() - self.start_min - self.break_min).max(0)
+    }
+}
+
+impl Job {
+    /// Minutes worked and øre earned in the pay period that ends in `month` ("2026-12").
+    pub fn month(&self, month: &str) -> (i64, i64) {
+        let minutes = self.shifts.iter().filter(|s| pay_month(&s.date, self.period_day) == month).map(Shift::minutes).sum();
+        (minutes, pay(minutes, self.hourly_ore))
+    }
+}
+
+/// Minutes at an hourly wage -> øre, rounded.
+pub fn pay(minutes: i64, hourly_ore: i64) -> i64 {
+    (minutes * hourly_ore + 30) / 60
+}
+
+/// The month ("2026-12") a day's work is paid in: the month its pay period ends.
+pub fn pay_month(date: &str, period_day: u8) -> String {
+    let month = date.get(..7).unwrap_or("");
+    let day = date.get(8..10).and_then(|d| d.parse::<u8>().ok()).unwrap_or(1);
+    if period_day > 1 && day >= period_day { shift_month(month, 1) } else { month.to_string() }
+}
+
+/// First and last day of the pay period that ends in `month`: for periods starting on the 21st,
+/// 21 November to 20 December; for calendar months, the month itself.
+pub fn period(month: &str, period_day: u8) -> (String, String) {
+    if period_day <= 1 {
+        let next = day_number(&format!("{}-01", shift_month(month, 1))).unwrap_or(0);
+        return (format!("{month}-01"), date_of(next - 1));
+    }
+    (format!("{}-{period_day:02}", shift_month(month, -1)), format!("{month}-{:02}", period_day - 1))
+}
+
+/// "09:30" -> 570 minutes after midnight.
+pub fn parse_time(s: &str) -> Option<i64> {
+    let (hours, minutes) = s.trim().split_once(':')?;
+    // A time field may add seconds: "09:30:00".
+    let (hours, minutes) = (hours.parse::<i64>().ok()?, minutes.get(..2)?.parse::<i64>().ok()?);
+    ((0..24).contains(&hours) && (0..60).contains(&minutes)).then_some(hours * 60 + minutes)
+}
+
+/// 570 -> "09:30". Past midnight it starts over.
+pub fn fmt_time(minutes: i64) -> String {
+    let minutes = minutes.rem_euclid(1440);
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+/// 270 minutes -> "4,5" hours, to the nearest hundredth.
+pub fn fmt_hours(minutes: i64) -> String {
+    let hundredths = (minutes * 100 + 30) / 60;
+    let text = format!("{},{:02}", hundredths / 100, hundredths % 100);
+    text.trim_end_matches('0').trim_end_matches(',').to_string()
+}
+
+pub const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+/// Day number -> its place in the week: 0 = Monday.
+pub fn weekday(day: i64) -> usize {
+    (day + 3).rem_euclid(7) as usize // day 0, 1 January 1970, was a Thursday
+}
+
+/// "yyyy-mm-dd" -> days since 1 January 1970, so dates can be counted with. None if it is not a date.
+pub fn day_number(date: &str) -> Option<i64> {
+    let part = |range: std::ops::Range<usize>| date.get(range).and_then(|n| n.parse::<i64>().ok());
+    let (year, month, day) = (part(0..4)?, part(5..7)?, part(8..10)?);
+    if date.len() != 10 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Years are counted from 1 March: the leap day then comes last, and a month's first day is a plain formula.
+    let year = if month <= 2 { year - 1 } else { year };
+    let (era, in_era) = (year.div_euclid(400), year.rem_euclid(400));
+    let in_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    Some(era * 146097 + in_era * 365 + in_era / 4 - in_era / 100 + in_year - 719468)
+}
+
+/// The reverse of day_number.
+pub fn date_of(day: i64) -> String {
+    let day = day + 719468;
+    let (era, in_era) = (day.div_euclid(146097), day.rem_euclid(146097));
+    let year = (in_era - in_era / 1460 + in_era / 36524 - in_era / 146096) / 365;
+    let in_year = in_era - (365 * year + year / 4 - year / 100);
+    let from_march = (5 * in_year + 2) / 153;
+    let month = (from_march + 2) % 12 + 1;
+    format!("{:04}-{:02}-{:02}", year + era * 400 + (month <= 2) as i64, month, in_year - (153 * from_march + 2) / 5 + 1)
+}
+
 pub fn name_of(members: &[Member], id: &str) -> String {
     members.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_default()
 }
@@ -408,6 +533,58 @@ mod tests {
         let g = Group { members: members.to_vec(), expenses: vec![paint], ..Default::default() };
         assert_eq!(csv(&g), "\u{feff}Date;What;Category;Amount;Paid by;Split;Repayment\r\n\
             2026-04-12;\"'=Bauhaus \"\"paint\"\"\";\"Shopping\";300,01;\"Anna\";\"Anna 150,01, Ben 150,00\";\r\n");
+    }
+
+    #[test]
+    fn counts_with_dates() {
+        assert_eq!((day_number("1970-01-01"), day_number("2026-10-28"), day_number("2024-02-29")), (Some(0), Some(20754), Some(19782)));
+        assert_eq!((day_number("2026-13-01"), day_number("junk"), day_number("2026-12-1")), (None, None, None));
+        // There and back for every day of 30 years, leap days and all.
+        for day in 10_000..21_000 {
+            assert_eq!(day_number(&date_of(day)), Some(day));
+        }
+        assert_eq!((date_of(20754), date_of(19782), date_of(19783)), ("2026-10-28".into(), "2024-02-29".into(), "2024-03-01".into()));
+        // 28 October 2026 was a Wednesday, 20 December 2026 is a Sunday.
+        assert_eq!((weekday(20754), WEEKDAYS[weekday(day_number("2026-12-20").unwrap())]), (2, "Sun"));
+    }
+
+    #[test]
+    fn hours_and_pay() {
+        let shift = |start: &str, end: &str, break_min: i64| Shift {
+            start_min: parse_time(start).unwrap(), end_min: parse_time(end).unwrap(), break_min, ..Default::default()
+        };
+        assert_eq!(shift("10:00", "15:00", 30).minutes(), 270);
+        assert_eq!(shift("22:00", "02:15", 0).minutes(), 255); // past midnight
+        assert_eq!(shift("10:00", "10:30", 45).minutes(), 0); // a break longer than the work is not negative pay
+        assert_eq!((parse_time("09:30"), parse_time("09:30:00"), parse_time("24:00"), parse_time("9.30")), (Some(570), Some(570), None, None));
+        assert_eq!((fmt_time(570), fmt_time(1440 + 135)), ("09:30".to_string(), "02:15".to_string()));
+        assert_eq!((fmt_hours(270), fmt_hours(600), fmt_hours(265), fmt_hours(0)), ("4,5".into(), "10".into(), "4,42".into(), "0".into()));
+        assert_eq!((pay(270, 15000), pay(10, 14950)), (67500, 2492)); // 24,9166 kr rounds to 24,92
+    }
+
+    #[test]
+    fn pay_periods() {
+        // From the 21st to the 20th: the period is paid in the month it ends.
+        assert_eq!(period("2026-12", 21), ("2026-11-21".to_string(), "2026-12-20".to_string()));
+        assert_eq!(period("2027-01", 21), ("2026-12-21".to_string(), "2027-01-20".to_string()));
+        assert_eq!((pay_month("2026-12-20", 21), pay_month("2026-12-21", 21), pay_month("2026-11-21", 21)), ("2026-12".into(), "2027-01".into(), "2026-12".into()));
+        // Calendar months, with the right last day.
+        assert_eq!(period("2026-12", 1), ("2026-12-01".to_string(), "2026-12-31".to_string()));
+        assert_eq!((period("2026-02", 1).1, period("2028-02", 1).1), ("2026-02-28".to_string(), "2028-02-29".to_string()));
+        assert_eq!(pay_month("2026-12-31", 1), "2026-12");
+
+        let work = |date: &str| Shift { date: date.into(), start_min: 600, end_min: 900, break_min: 30, ..Default::default() };
+        let job = Job { hourly_ore: 15000, period_day: 21, shifts: vec![work("2026-11-21"), work("2026-12-20"), work("2026-12-21")], ..Default::default() };
+        assert_eq!((job.month("2026-12"), job.month("2027-01"), job.month("2026-11")), ((540, 135000), (270, 67500), (0, 0)));
+    }
+
+    #[test]
+    fn reads_jobs_from_supabase() {
+        let json = r#"[{"id":"j1","user_id":"u1","name":"Workshop","hourly_ore":15000,"period_day":21,"timesheet":true,
+            "sheet_name":"Anna","sheet_number":"1234","sheet_dept":"5610","created_at":"2026-12-18T10:00:00+00:00",
+            "shifts":[{"id":"s1","job_id":"j1","date":"2026-12-18","start_min":600,"end_min":900,"break_min":30,"created_at":"2026-12-18T10:05:00+00:00"}]}]"#;
+        let jobs: Vec<Job> = serde_json::from_str(json).unwrap();
+        assert!(jobs[0].timesheet && jobs[0].period_day == 21 && jobs[0].shifts[0].minutes() == 270);
     }
 
     #[test]

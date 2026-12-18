@@ -248,16 +248,23 @@ export async function logout() {
   return unwrap(await (await db).auth.signOut({ scope: "local" }));
 }
 
-/** Every group this account may see, with its people, expenses and monthly payments nested inside. */
+/**
+ * Everything the account may see, as { groups, jobs, jobs_error }: every group with its people, expenses
+ * and monthly payments nested inside, and the account's own jobs with the work logged on them.
+ */
 export async function load() {
   const client = await db;
   // First record the monthly payments that have fallen due since the last visit.
   unwrap(await client.rpc("post_recurring"));
   // The !..._fkey part names the exact link to follow, since expenses point at both groups and members.
-  const query = client
+  const groups = client
     .from("groups")
-    .select("*, members!members_group_id_fkey(*), expenses!expenses_group_id_fkey(*), recurring!recurring_group_id_fkey(*), budgets!budgets_group_id_fkey(*)");
-  return unwrap(await query.order("created_at").order("seq", { referencedTable: "members" }));
+    .select("*, members!members_group_id_fkey(*), expenses!expenses_group_id_fkey(*), recurring!recurring_group_id_fkey(*), budgets!budgets_group_id_fkey(*)")
+    .order("created_at")
+    .order("seq", { referencedTable: "members" });
+  const [found, jobs] = await Promise.all([groups, client.from("jobs").select("*, shifts(*)").order("created_at")]);
+  // Jobs failing to load (supabase/schema_4_jobs.sql not run yet) must not take the expenses down with them.
+  return `{"groups":${unwrap(found)},"jobs":${JSON.stringify(jobs.data ?? [])},"jobs_error":${JSON.stringify(jobs.error?.message ?? "")}}`;
 }
 
 export async function rpc(fn, args) {
@@ -280,10 +287,10 @@ export function copy(text) {
   return navigator.clipboard.writeText(text);
 }
 
-/** Hands the text to the browser as a file to save. */
-export function download(name, text) {
+/** Hands text, or the bytes of a file of the given media type, to the browser as a file to save. */
+export function download(name, data, type = "text/csv;charset=utf-8") {
   const link = document.createElement("a");
-  link.href = URL.createObjectURL(new Blob([text], { type: "text/csv;charset=utf-8" }));
+  link.href = URL.createObjectURL(new Blob([data], { type }));
   link.download = name;
   link.click();
   // Not revoked at once: Safari reads the file a moment after the click.

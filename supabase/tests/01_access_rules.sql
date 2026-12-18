@@ -1,6 +1,6 @@
 -- Access-rule tests. Run on a throwaway Postgres, in this order:
 --   00_local_auth_stub.sql, ../schema.sql, ../schema_2_monthly_payments.sql,
---   ../schema_3_editing_budgets_people.sql, this file.
+--   ../schema_3_editing_budgets_people.sql, ../schema_4_jobs.sql, this file.
 -- Any failed check raises an error; reaching the last line means everything passed.
 
 insert into auth.users values
@@ -184,6 +184,37 @@ do $$ begin
     'a person without an account who is in recorded expenses cannot be removed';
 end $$;
 
+-- Jobs and logged work are private: Anna's are hers alone, also towards Ben, who shared a household with her.
+insert into jobs (name, hourly_ore, period_day, timesheet) values ('Workshop', 15000, 21, true);
+insert into ids select 'job', id from jobs;
+insert into shifts (job_id, date, start_min, end_min, break_min) select id, '2026-12-18', 600, 900, 30 from jobs;
+do $$ begin
+  assert (select user_id from jobs) = auth.uid(), 'a job belongs to the account that made it';
+  update jobs set hourly_ore = 16000, period_day = 1;
+  update shifts set end_min = 930;
+  assert (select hourly_ore from jobs) = 16000 and (select end_min from shifts) = 930, 'you can change your own job and work';
+  assert pg_temp.refused('update jobs set period_day = 29'), 'a pay period starts on day 1 to 28';
+  assert pg_temp.refused('update shifts set start_min = 1440'), 'a time of day is before midnight';
+  assert pg_temp.refused($q$update jobs set user_id = '00000000-0000-0000-0000-00000000000b'$q$), 'a job cannot be handed to someone else';
+end $$;
+select pg_temp.act_as('ben');
+do $$ begin
+  assert (select count(*) from jobs) = 0 and (select count(*) from shifts) = 0, 'nobody else sees your jobs or work';
+  assert pg_temp.refused('update jobs set hourly_ore = 1'), 'nobody else can change your job';
+  assert pg_temp.refused('delete from jobs'), 'nobody else can delete your job';
+  assert pg_temp.refused('update shifts set break_min = 0'), 'nobody else can change your work';
+  assert pg_temp.refused('delete from shifts'), 'nobody else can delete your work';
+  assert pg_temp.refused(format($q$insert into shifts (job_id, date, start_min, end_min) values (%L, '2026-12-18', 600, 900)$q$,
+    (select id from ids where key = 'job'))), 'nobody else can log work on your job';
+  assert pg_temp.refused($q$insert into jobs (user_id, name, hourly_ore) values ('00000000-0000-0000-0000-00000000000a', 'x', 1)$q$),
+    'a job cannot be made in someone else''s name';
+  insert into jobs (name, hourly_ore) values ('Café', 14000);
+  insert into shifts (job_id, date, start_min, end_min) select id, '2026-12-18', 600, 900 from jobs;
+  assert (select count(*) from jobs) = 1 and (select count(*) from shifts) = 1, 'Ben sees his own job and work only';
+  assert pg_temp.refused(format('update shifts set job_id = %L', (select id from ids where key = 'job'))),
+    'work cannot be moved onto someone else''s job';
+end $$;
+
 -- Signed out: nothing at all.
 reset role;
 set role anon;
@@ -191,6 +222,8 @@ select pg_temp.act_as('nobody');
 do $$ begin
   assert pg_temp.refused('select * from groups'), 'signed-out visitors cannot read groups';
   assert pg_temp.refused('select * from expenses'), 'signed-out visitors cannot read expenses';
+  assert pg_temp.refused('select * from jobs'), 'signed-out visitors cannot read jobs';
+  assert pg_temp.refused('select * from shifts'), 'signed-out visitors cannot read logged work';
   assert pg_temp.refused($q$select create_group('x', 'household', 'x', '{}')$q$), 'signed-out visitors cannot create groups';
 end $$;
 reset role;
@@ -199,10 +232,16 @@ reset role;
 set role authenticated;
 select pg_temp.act_as('anna');
 delete from groups where id = (select id from ids where key = 'flat');
+delete from jobs;
 do $$ begin
   assert (select count(*) from groups) = 1, 'only the personal space is left';
 end $$;
 reset role;
+do $$ begin
+  assert (select count(*) from jobs) = 1 and (select count(*) from shifts) = 1, 'deleting a job removes its work, and only Anna''s own went';
+  delete from auth.users where id = '00000000-0000-0000-0000-00000000000b';
+  assert (select count(*) from jobs) = 0 and (select count(*) from shifts) = 0, 'removing an account removes its jobs and work';
+end $$;
 do $$ begin
   assert (select count(*) from expenses) = 0 and (select count(*) from members) = 1, 'deleting a group removes its people and expenses';
   assert (select count(*) from recurring) = 0, 'deleting a group removes its monthly payments';

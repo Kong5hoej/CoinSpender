@@ -1,6 +1,7 @@
 mod model;
 mod scan;
 mod tax;
+mod timesheet;
 
 use leptos::prelude::*;
 use leptos::{ev, task::spawn_local};
@@ -40,6 +41,9 @@ extern "C" {
     #[wasm_bindgen(catch)]
     async fn copy(text: &str) -> Result<JsValue, JsValue>;
     fn download(name: &str, text: &str);
+    /// The same for a file that is not text; `kind` is its media type.
+    #[wasm_bindgen(js_name = download)]
+    fn download_bytes(name: &str, bytes: &[u8], kind: &str);
 
     // The live camera: on, off, and what it sees right now as barcode digits / OCR text.
     #[wasm_bindgen(catch)]
@@ -100,8 +104,20 @@ struct User {
 struct Ctx {
     user: RwSignal<Option<User>>,
     groups: RwSignal<Vec<Group>>,
+    /// The account's own jobs, for the Budget page.
+    jobs: RwSignal<Vec<Job>>,
+    /// Why the jobs could not be loaded, if they could not. The rest of the app works without them.
+    jobs_error: RwSignal<String>,
     error: RwSignal<String>,
     busy: RwSignal<bool>,
+}
+
+/// What load() in glue.js returns.
+#[derive(Deserialize)]
+struct Loaded {
+    groups: Vec<Group>,
+    jobs: Vec<Job>,
+    jobs_error: String,
 }
 
 impl Ctx {
@@ -109,7 +125,10 @@ impl Ctx {
     // Fine for a household's worth of data; switch to Supabase Realtime if people want instant updates.
     async fn reload(self) -> Result<(), String> {
         let json = load().await.map_err(message)?.as_string().unwrap_or_default();
-        self.groups.set(serde_json::from_str(&json).map_err(|e| format!("Unexpected data from the server: {e}"))?);
+        let loaded: Loaded = serde_json::from_str(&json).map_err(|e| format!("Unexpected data from the server: {e}"))?;
+        self.groups.set(loaded.groups);
+        self.jobs.set(loaded.jobs);
+        self.jobs_error.set(loaded.jobs_error);
         Ok(())
     }
 
@@ -170,6 +189,7 @@ enum Screen {
     Group(String, bool),
     /// Choosing the space to add a charge to.
     Add,
+    Budget,
     Skat,
     Profile,
     Home,
@@ -180,6 +200,8 @@ fn App() -> impl IntoView {
     let ctx = Ctx {
         user: RwSignal::new(None),
         groups: RwSignal::new(vec![]),
+        jobs: RwSignal::new(vec![]),
+        jobs_error: RwSignal::new(String::new()),
         error: RwSignal::new(String::new()),
         busy: RwSignal::new(false),
     };
@@ -187,7 +209,7 @@ fn App() -> impl IntoView {
     // Arrived from a password-reset email: already signed in by the link, and must now pick a password.
     let recovery = RwSignal::new(recovering());
 
-    // The URL hash is the route: "#<group id>", "#join=<invite code>", "#add", "#add=<group id>", "#skat" or "#profile". It makes the phone's back
+    // The URL hash is the route: "#<group id>", "#join=<invite code>", "#add", "#add=<group id>", "#budget", "#skat" or "#profile". It makes the phone's back
     // button work and lets an invite link survive the detour through the login screen.
     let hash = || window().location().hash().unwrap_or_default().trim_start_matches('#').to_string();
     let route = RwSignal::new(hash());
@@ -228,6 +250,7 @@ fn App() -> impl IntoView {
             return Screen::Join(code.to_string());
         }
         match route.as_str() {
+            "budget" => return Screen::Budget,
             "skat" => return Screen::Skat,
             "profile" => return Screen::Profile,
             _ => {}
@@ -235,9 +258,7 @@ fn App() -> impl IntoView {
         let adding = route == "add" || route.starts_with("add=");
         let id = ctx.groups.with(|gs| {
             let wanted = route.strip_prefix("add=").unwrap_or(&route);
-            // With a single space there is nothing to choose between.
-            let only = gs.first().filter(|_| route == "add" && gs.len() == 1);
-            gs.iter().find(|g| g.id == wanted).or(only).map(|g| g.id.clone())
+            gs.iter().find(|g| g.id == wanted).map(|g| g.id.clone())
         });
         match id {
             Some(id) => Screen::Group(id, adding),
@@ -251,13 +272,14 @@ fn App() -> impl IntoView {
         let here = match screen.get() {
             Screen::Home | Screen::Group(_, false) => "",
             Screen::Add | Screen::Group(_, true) => "add",
+            Screen::Budget => "budget",
             Screen::Skat => "skat",
             Screen::Profile => "profile",
             _ => return None,
         };
         Some(view! {
             <nav class="menu" aria-label="Menu">
-                {[("", "🏠", "Dashboard"), ("add", "➕", "Add"), ("skat", "🧾", "Skat"), ("profile", "👤", "Profile")].into_iter().map(|(to, ico, name)| view! {
+                {[("", "🏠", "Dashboard"), ("add", "➕", "Add"), ("budget", "💰", "Budget"), ("skat", "🧾", "Skat"), ("profile", "👤", "Profile")].into_iter().map(|(to, ico, name)| view! {
                     <a href=format!("#{to}") aria-current=(to == here).then_some("page")><span aria-hidden="true">{ico}</span>{name}</a>
                 }).collect_view()}
             </nav>
@@ -274,6 +296,7 @@ fn App() -> impl IntoView {
                 Screen::Join(code) => view! { <Join ctx code /> }.into_any(),
                 Screen::Group(id, adding) => view! { <GroupPage ctx id adding /> }.into_any(),
                 Screen::Add => view! { <Add ctx /> }.into_any(),
+                Screen::Budget => view! { <Budget ctx /> }.into_any(),
                 Screen::Skat => view! { <Skat ctx /> }.into_any(),
                 Screen::Profile => view! { <Profile ctx /> }.into_any(),
                 Screen::Home => view! { <Home ctx /> }.into_any(),
@@ -441,33 +464,7 @@ fn category_bars(mut sums: Vec<(String, i64)>, budgets: &[Budget]) -> impl IntoV
 
 #[component]
 fn Home(ctx: Ctx) -> impl IntoView {
-    let user = ctx.user.get_untracked();
-    let my_id = StoredValue::new(user.as_ref().map(|u| u.id.clone()).unwrap_or_default());
-    let me = StoredValue::new(user.map(|u| u.name).unwrap_or_default());
-    let name = RwSignal::new(String::new());
-    let others = RwSignal::new(String::new());
-    let kind = RwSignal::new("household".to_string());
-    let error = RwSignal::new("");
-
-    let create = move |ev: ev::SubmitEvent| {
-        ev.prevent_default();
-        let (title, my_name) = (name.get().trim().to_string(), me.get_value());
-        if title.is_empty() {
-            return error.set("Give it a name.");
-        }
-        let mut people: Vec<String> = vec![];
-        for p in others.get().split(',').map(str::trim).filter(|p| !p.is_empty() && *p != my_name) {
-            if !people.iter().any(|x| x == p) {
-                people.push(p.to_string());
-            }
-        }
-        error.set("");
-        let args = json!({ "group_name": title, "group_kind": kind.get(), "my_name": my_name, "others": people }).to_string();
-        ctx.save(async move { rpc("create_group", &args).await }, move |_| {
-            name.set(String::new());
-            others.set(String::new());
-        });
-    };
+    let my_id = StoredValue::new(ctx.user.get_untracked().map(|u| u.id).unwrap_or_default());
 
     let overview = move || ctx.groups.with(|gs| {
         let month = today()[..7].to_string();
@@ -642,22 +639,6 @@ fn Home(ctx: Ctx) -> impl IntoView {
             </div>
             <p><small>"Your share in every space. Each row has one column per month, January to December."</small></p>
             {year_view}
-        </details>
-        <details class="card">
-            <summary>"New household or occasion"</summary>
-            <form on:submit=create>
-                <label>"Name"<input bind:value=name placeholder="Our flat, Skagen trip…" /></label>
-                <label>"Type"
-                    <select on:change=move |ev| kind.set(event_target_value(&ev))>
-                        <option value="household">"Household: everyday shared costs"</option>
-                        <option value="occasion">"Occasion: a trip, a dinner, a party"</option>
-                    </select>
-                </label>
-                <label>"Other people (optional, comma-separated)"<input bind:value=others placeholder="Anna, Jonas" /></label>
-                <p><small>"You are added automatically. The others can join later with an invite link."</small></p>
-                <p class="error" role="alert">{move || error.get()}</p>
-                <button type="submit" disabled=move || ctx.busy.get()>"Create"</button>
-            </form>
         </details>
     }
 }
@@ -1529,10 +1510,36 @@ fn GroupPage(ctx: Ctx, id: String, adding: bool) -> impl IntoView {
 
 #[component]
 fn Add(ctx: Ctx) -> impl IntoView {
+    let me = StoredValue::new(ctx.user.get_untracked().map(|u| u.name).unwrap_or_default());
+    let name = RwSignal::new(String::new());
+    let others = RwSignal::new(String::new());
+    let kind = RwSignal::new("household".to_string());
+    let error = RwSignal::new("");
+
+    let create = move |ev: ev::SubmitEvent| {
+        ev.prevent_default();
+        let (title, my_name) = (name.get().trim().to_string(), me.get_value());
+        if title.is_empty() {
+            return error.set("Give it a name.");
+        }
+        let mut people: Vec<String> = vec![];
+        for p in others.get().split(',').map(str::trim).filter(|p| !p.is_empty() && *p != my_name) {
+            if !people.iter().any(|x| x == p) {
+                people.push(p.to_string());
+            }
+        }
+        error.set("");
+        let args = json!({ "group_name": title, "group_kind": kind.get(), "my_name": my_name, "others": people }).to_string();
+        // Straight to the new space: that is where its first expense is added and its people invited.
+        ctx.save(async move { rpc("create_group", &args).await }, |group_id| {
+            go(&group_id.as_string().and_then(|j| serde_json::from_str::<String>(&j).ok()).unwrap_or_default());
+        });
+    };
+
     view! {
-        <h1>"Add a charge"</h1>
+        <h1>"Add"</h1>
         <section>
-            <h2>"Which space?"</h2>
+            <h2>"An expense: in which space?"</h2>
             <ul class="list">
                 {move || ctx.groups.with(|gs| gs.iter().map(|g| view! {
                     <li><a class="row" href=format!("#add={}", g.id)>
@@ -1542,6 +1549,469 @@ fn Add(ctx: Ctx) -> impl IntoView {
                 }).collect_view())}
             </ul>
         </section>
+        <details class="card">
+            <summary>"New household or occasion"</summary>
+            <form on:submit=create>
+                <label>"Name"<input bind:value=name placeholder="Our flat, Skagen trip…" /></label>
+                <label>"Type"
+                    <select on:change=move |ev| kind.set(event_target_value(&ev))>
+                        <option value="household">"Household: everyday shared costs"</option>
+                        <option value="occasion">"Occasion: a trip, a dinner, a party"</option>
+                    </select>
+                </label>
+                <label>"Other people (optional, comma-separated)"<input bind:value=others placeholder="Anna, Jonas" /></label>
+                <p><small>"You are added automatically. The others can join later with an invite link."</small></p>
+                <p class="error" role="alert">{move || error.get()}</p>
+                <button type="submit" disabled=move || ctx.busy.get()>"Create"</button>
+            </form>
+        </details>
+    }
+}
+
+/// 21 -> "21st".
+fn ordinal(n: u8) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
+/// Jobs, the work logged on them, and what it pays month by month.
+#[component]
+fn Budget(ctx: Ctx) -> impl IntoView {
+    let me = StoredValue::new(ctx.user.get_untracked().map(|u| u.name).unwrap_or_default());
+
+    // The job form. `job_editing` is the id of the job being changed; None = the form adds a new one.
+    let job_editing = RwSignal::new(None::<String>);
+    let job_name = RwSignal::new(String::new());
+    let job_rate = RwSignal::new(String::new());
+    let job_day = RwSignal::new(String::new());
+    let job_sheet = RwSignal::new(false);
+    let sheet_name = RwSignal::new(String::new());
+    let sheet_number = RwSignal::new(String::new());
+    let sheet_dept = RwSignal::new(String::new());
+    let job_error = RwSignal::new("");
+    let job_form = NodeRef::<leptos::html::Details>::new();
+
+    // The work form, the same way.
+    let work_editing = RwSignal::new(None::<String>);
+    let work_job = RwSignal::new(String::new());
+    let work_date = RwSignal::new(today());
+    let work_from = RwSignal::new(String::new());
+    let work_to = RwSignal::new(String::new());
+    let work_break = RwSignal::new(String::new());
+    let work_error = RwSignal::new("");
+    let work_status = RwSignal::new(String::new());
+    let work_form = NodeRef::<leptos::html::Details>::new();
+
+    // The dates shown and exported for a job, by job id, once they have been moved. Until then they are
+    // the pay period that ends this month: for a job paid from the 21st, the 21st of last month to the 20th of this.
+    let ranges = RwSignal::new(HashMap::<String, (String, String)>::new());
+    let range_of = move |job: &str, period_day: u8| ranges.with(|r| r.get(job).cloned()).unwrap_or_else(|| period(&today()[..7], period_day));
+    let year = RwSignal::new(today()[..4].parse::<i32>().unwrap_or_default());
+
+    let clear_job = move || {
+        job_editing.set(None);
+        for field in [job_name, job_rate, job_day, sheet_name, sheet_number, sheet_dept] {
+            field.set(String::new());
+        }
+        job_sheet.set(false);
+        job_error.set("");
+        if let Some(form) = job_form.get_untracked() {
+            form.set_open(false);
+        }
+    };
+
+    let save_job = move |ev: ev::SubmitEvent| {
+        ev.prevent_default();
+        let name = job_name.get().trim().to_string();
+        if name.is_empty() {
+            return job_error.set("Give the job a name.");
+        }
+        let Some(rate) = parse_ore(&job_rate.get()) else {
+            return job_error.set("Enter the pay for an hour, for example 150.");
+        };
+        let day = job_day.get();
+        let day = if day.trim().is_empty() { Some(1) } else { day.trim().parse::<u8>().ok().filter(|day| (1..=28).contains(day)) };
+        let Some(day) = day else {
+            return job_error.set("The pay period starts on a day from 1 to 28.");
+        };
+        job_error.set("");
+        let heading = [sheet_name, sheet_number, sheet_dept].map(|field| field.get().trim().to_string());
+        let row = json!({
+            "name": name, "hourly_ore": rate, "period_day": day, "timesheet": job_sheet.get(),
+            "sheet_name": heading[0], "sheet_number": heading[1], "sheet_dept": heading[2],
+        }).to_string();
+        match job_editing.get() {
+            Some(job) => ctx.save(async move { update("jobs", &job, &row).await }, move |_| clear_job()),
+            None => ctx.save(async move { insert("jobs", &row).await }, move |_| clear_job()),
+        }
+    };
+
+    let delete_job = move |_| {
+        if let Some(job) = job_editing.get().filter(|_| confirm("Delete this job and all the work logged on it?")) {
+            ctx.save(async move { remove("jobs", &job).await }, move |_| clear_job());
+        }
+    };
+
+    // The job the work form is for, as (id, pay for an hour, first day of its pay period): the one picked, or the first.
+    let chosen = move || ctx.jobs.with(|jobs| {
+        let picked = work_job.with(|id| jobs.iter().find(|j| j.id == *id));
+        picked.or(jobs.first()).map(|j| (j.id.clone(), j.hourly_ore, j.period_day))
+    });
+
+    // What is typed in the work form, or what is wrong with it.
+    let typed = move || {
+        let (Some(start_min), Some(end_min)) = (parse_time(&work_from.get()), parse_time(&work_to.get())) else {
+            return Err("Fill in when you started and when you stopped.");
+        };
+        let pause = work_break.get();
+        let pause = if pause.trim().is_empty() { Some(0) } else { pause.trim().parse::<i64>().ok().filter(|min| (0..1440).contains(min)) };
+        let Some(break_min) = pause else {
+            return Err("Enter the break in whole minutes, for example 30.");
+        };
+        let shift = Shift { id: String::new(), date: work_date.get(), start_min, end_min, break_min };
+        // A date input gives yyyy-mm-dd or nothing.
+        if shift.date.len() != 10 {
+            return Err("Pick the date.");
+        }
+        if start_min == end_min {
+            return Err("It starts and stops at the same time.");
+        }
+        if shift.minutes() == 0 {
+            return Err("The break is as long as the work.");
+        }
+        Ok(shift)
+    };
+
+    // What the work in the form comes to, shown while it is typed.
+    let preview = move || {
+        let (shift, (_, rate, _)) = (typed().ok()?, chosen()?);
+        let night = if shift.end_min < shift.start_min { " It ends the next day." } else { "" };
+        Some(format!("{} hours, {}.{night}", fmt_hours(shift.minutes()), fmt_kr(pay(shift.minutes(), rate))))
+    };
+
+    let clear_work = move || {
+        work_editing.set(None);
+        work_date.set(today());
+        for field in [work_from, work_to, work_break, work_status] {
+            field.set(String::new());
+        }
+        work_error.set("");
+        if let Some(form) = work_form.get_untracked() {
+            form.set_open(false);
+        }
+    };
+
+    let edit_work = move |job: String, s: Shift| {
+        work_job.set(job);
+        work_date.set(s.date);
+        work_from.set(fmt_time(s.start_min));
+        work_to.set(fmt_time(s.end_min));
+        work_break.set(Some(s.break_min).filter(|min| *min > 0).map(|min| min.to_string()).unwrap_or_default());
+        work_error.set("");
+        work_status.set(String::new());
+        work_editing.set(Some(s.id));
+        if let Some(form) = work_form.get_untracked() {
+            form.set_open(true);
+            form.scroll_into_view();
+        }
+    };
+
+    let save_work = move |ev: ev::SubmitEvent| {
+        ev.prevent_default();
+        let Some((job, _, period_day)) = chosen() else { return };
+        work_status.set(String::new());
+        let shift = match typed() {
+            Ok(shift) => shift,
+            Err(e) => return work_error.set(e),
+        };
+        let edit = work_editing.get();
+        // The form stays filled in after adding, so a second tap would log the same work again.
+        let twice = ctx.jobs.with(|jobs| jobs.iter().filter(|j| j.id == job).flat_map(|j| &j.shifts).any(|s| {
+            Some(&s.id) != edit.as_ref() && (s.date.as_str(), s.start_min, s.end_min) == (shift.date.as_str(), shift.start_min, shift.end_min)
+        }));
+        if twice {
+            return work_error.set("That work is already logged.");
+        }
+        work_error.set("");
+        let row = json!({
+            "job_id": job, "date": shift.date, "start_min": shift.start_min, "end_min": shift.end_min, "break_min": shift.break_min,
+        }).to_string();
+        let changed = edit.is_some();
+        let done = move |_| {
+            // The work must be seen in the list: if the dates shown for the job do not cover it, show its pay period.
+            let (from, to) = untrack(|| range_of(&job, period_day));
+            if shift.date < from || shift.date > to {
+                ranges.update(|r| { r.insert(job, period(&pay_month(&shift.date, period_day), period_day)); });
+            }
+            if changed {
+                return clear_work();
+            }
+            // Adding keeps the form open and filled in: a month of work is often typed in one go, with the same hours.
+            let day = day_number(&shift.date).map_or("", |day| WEEKDAYS[weekday(day)]);
+            work_status.set(format!("Added {day} {}, {} hours. Pick the next date to log more.", short_date(&shift.date), fmt_hours(shift.minutes())));
+        };
+        match edit {
+            Some(id) => ctx.save(async move { update("shifts", &id, &row).await }, done),
+            None => ctx.save(async move { insert("shifts", &row).await }, done),
+        }
+    };
+
+    let hero = move || ctx.jobs.with(|jobs| {
+        let month = today()[..7].to_string();
+        // Minutes and øre over every job, for the pay of one month.
+        let total = |month: &str| jobs.iter().map(|j| j.month(month)).fold((0, 0), |sum, m| (sum.0 + m.0, sum.1 + m.1));
+        let months: Vec<String> = (-5..=0).map(|by| shift_month(&month, by)).collect();
+        let totals: Vec<(i64, i64)> = months.iter().map(|m| total(m)).collect();
+        let peak = totals.iter().map(|t| t.1).max().unwrap_or(0).max(1);
+        // Work after the 20th, in a job paid from the 21st, already counts towards next month.
+        let next = shift_month(&month, 1);
+        let ahead = total(&next);
+        (!jobs.is_empty()).then(|| view! {
+            <section class="hero">
+                <p class="label">{format!("Estimated pay in {}", month_name(&month))}</p>
+                <p class="total">{fmt_kr(totals[5].1)}</p>
+                <p class="sub">{format!("{} hours, before tax", fmt_hours(totals[5].0))}</p>
+                {(ahead.0 > 0).then(|| view! { <p class="sub">{format!("{} so far for {}", fmt_kr(ahead.1), month_name(&next))}</p> })}
+                <ol class="trend" aria-label="Your pay, last six months">
+                    {months.iter().zip(&totals).map(|(m, (_, ore))| view! {
+                        <li title=format!("{}: {}", month_name(m), fmt_kr(*ore))>
+                            <i style=format!("height:{}%", ore * 100 / peak)></i>
+                            <small>{month_name(m).get(..3).unwrap_or("")}</small>
+                            <span class="sr">{fmt_kr(*ore)}</span>
+                        </li>
+                    }).collect_view()}
+                </ol>
+            </section>
+        })
+    });
+
+    // One section per job: its work in the dates chosen, and the timesheet for those dates.
+    let cards = move || ctx.jobs.get().into_iter().map(|job| {
+        let paid = if job.period_day > 1 {
+            format!("paid from the {} to the {}", ordinal(job.period_day), ordinal(job.period_day - 1))
+        } else {
+            "paid by the calendar month".to_string()
+        };
+        let (name, terms) = (job.name.clone(), format!("{} an hour · {paid}", fmt_kr(job.hourly_ore)));
+        let (timesheet, change_label) = (job.timesheet, format!("Change {}", job.name));
+        let job = StoredValue::new(job);
+        let range = move || job.with_value(|j| range_of(&j.id, j.period_day));
+        let set_range = move |range: (String, String)| ranges.update(|r| { r.insert(job.with_value(|j| j.id.clone()), range); });
+        // One pay period back or on, counted from the last date shown.
+        let step = move |by: i32| {
+            let day = job.with_value(|j| j.period_day);
+            set_range(period(&shift_month(&pay_month(&untrack(range).1, day), by), day));
+        };
+        let pick = move |end: bool, ev: ev::Event| {
+            let (date, mut range) = (event_target_value(&ev), untrack(range));
+            // A date input that is emptied gives nothing: keep the date it had.
+            if date.len() == 10 {
+                if end { range.1 = date } else { range.0 = date }
+                set_range(range);
+            }
+        };
+        let change = move |_| job.with_value(|j| {
+            job_editing.set(Some(j.id.clone()));
+            job_name.set(j.name.clone());
+            job_rate.set(fmt_amount(j.hourly_ore));
+            job_day.set(j.period_day.to_string());
+            job_sheet.set(j.timesheet);
+            sheet_name.set(j.sheet_name.clone());
+            sheet_number.set(j.sheet_number.clone());
+            sheet_dept.set(j.sheet_dept.clone());
+            job_error.set("");
+            if let Some(form) = job_form.get_untracked() {
+                form.set_open(true);
+                form.scroll_into_view();
+            }
+        });
+        let export = move |_| {
+            let (from, to) = untrack(range);
+            if from > to {
+                return ctx.error.set("The first date is after the last. Change one of them, then save the timesheet again.".into());
+            }
+            ctx.error.set(String::new());
+            let mut job = job.get_value();
+            if job.sheet_name.trim().is_empty() {
+                job.sheet_name = me.get_value();
+            }
+            download_bytes(&format!("Timeseddel {from} til {to}.xlsx"), &timesheet::xlsx(&job, &from, &to), timesheet::XLSX);
+        };
+        view! {
+            <section>
+                <div class="row job">
+                    <span class="grow"><strong>{name}</strong><small>{terms}</small></span>
+                    <button type="button" class="del" aria-label=change_label on:click=change>"✎"</button>
+                </div>
+                <div class="row">
+                    <label class="grow">"From"<input type="date" prop:value=move || range().0 on:change=move |ev| pick(false, ev) /></label>
+                    <label class="grow">"To"<input type="date" prop:value=move || range().1 on:change=move |ev| pick(true, ev) /></label>
+                </div>
+                <div class="scan">
+                    <button type="button" class="quiet" on:click=move |_| step(-1)>"‹ Earlier"</button>
+                    <button type="button" class="quiet" on:click=move |_| step(1)>"Later ›"</button>
+                </div>
+                {move || {
+                    let (from, to) = range();
+                    job.with_value(|job| {
+                        let mut list: Vec<Shift> = job.shifts.iter().filter(|s| from <= s.date && s.date <= to).cloned().collect();
+                        if list.is_empty() {
+                            return view! { <p class="empty">"No work logged in these dates."</p> }.into_any();
+                        }
+                        list.sort_by(|a, b| (&a.date, a.start_min).cmp(&(&b.date, b.start_min)));
+                        let minutes: i64 = list.iter().map(Shift::minutes).sum();
+                        let rate = job.hourly_ore;
+                        view! {
+                            <p class="stat">{format!("{} hours", fmt_hours(minutes))}<small>{format!("{} in these dates", fmt_kr(pay(minutes, rate)))}</small></p>
+                            <ul class="list">
+                                {list.into_iter().map(|s| {
+                                    let day = format!("{} {}", day_number(&s.date).map_or("", |day| WEEKDAYS[weekday(day)]), short_date(&s.date));
+                                    let pause = if s.break_min > 0 { format!(" · {} min break", s.break_min) } else { String::new() };
+                                    let times = format!("{}–{}{pause}", fmt_time(s.start_min), fmt_time(s.end_min));
+                                    let (hours, earned) = (format!("{} h", fmt_hours(s.minutes())), fmt_kr(pay(s.minutes(), rate)));
+                                    let (change_label, delete_label) = (format!("Change {day}"), format!("Delete {day}"));
+                                    let (job_id, shift_id) = (job.id.clone(), s.id.clone());
+                                    let change = move |_| edit_work(job_id.clone(), s.clone());
+                                    let delete = move |_| if confirm("Delete this work?") {
+                                        let shift_id = shift_id.clone();
+                                        ctx.save(async move { remove("shifts", &shift_id).await }, |_| {});
+                                    };
+                                    view! {
+                                        <li class="row">
+                                            <span class="grow"><strong>{day}</strong><small>{times}</small></span>
+                                            <span class="num">{hours}<small>{earned}</small></span>
+                                            <button type="button" class="del" aria-label=change_label on:click=change>"✎"</button>
+                                            <button type="button" class="del" aria-label=delete_label on:click=delete>"✕"</button>
+                                        </li>
+                                    }
+                                }).collect_view()}
+                            </ul>
+                        }.into_any()
+                    })
+                }}
+                {timesheet.then(|| view! { <button type="button" class="quiet wide" on:click=export>"Save timesheet (Excel)"</button> })}
+            </section>
+        }
+    }).collect_view();
+
+    // The months of one year that have work in them, each with its hours per job, and the year in total.
+    let by_month = move || ctx.jobs.with(|jobs| {
+        let year = year.get();
+        let (mut hours, mut earned) = (0, 0);
+        let rows = (1..=12).filter_map(|month| {
+            let month = format!("{year}-{month:02}");
+            let worked: Vec<(&str, i64, i64)> = jobs.iter().map(|j| (j.name.as_str(), j.month(&month))).filter(|(_, m)| m.0 > 0).map(|(name, m)| (name, m.0, m.1)).collect();
+            if worked.is_empty() {
+                return None;
+            }
+            let (minutes, ore) = worked.iter().fold((0, 0), |sum, job| (sum.0 + job.1, sum.1 + job.2));
+            hours += minutes;
+            earned += ore;
+            let per_job: Vec<String> = worked.iter().map(|(name, minutes, _)| format!("{name} {} h", fmt_hours(*minutes))).collect();
+            Some(view! {
+                <li class="row">
+                    <span class="grow"><strong>{month_name(&month)}</strong><small>{per_job.join(" · ")}</small></span>
+                    <span class="num">{fmt_kr(ore)}<small>{format!("{} hours", fmt_hours(minutes))}</small></span>
+                </li>
+            })
+        }).collect_view();
+        if hours == 0 {
+            return view! { <p class="empty">{format!("No work logged for {year}.")}</p> }.into_any();
+        }
+        view! {
+            <ul class="list">
+                {rows}
+                <li class="row"><strong>"The year"</strong><span class="num">{fmt_kr(earned)}<small>{format!("{} hours", fmt_hours(hours))}</small></span></li>
+            </ul>
+        }.into_any()
+    });
+
+    view! {
+        <h1>"Budget"<small>"Your jobs, the hours you work and what they pay, before tax."</small></h1>
+        <Show when=move || ctx.jobs_error.with(|e| !e.is_empty())>
+            <section>
+                <p class="error">{move || format!("Your jobs could not be loaded: {}", ctx.jobs_error.get())}</p>
+                <p class="empty">"If the Budget page is new here, run supabase/schema_4_jobs.sql in Supabase first (see the README)."</p>
+            </section>
+        </Show>
+        <Show when=move || ctx.jobs.with(Vec::is_empty) && ctx.jobs_error.with(String::is_empty)>
+            <p>"Add your first job below: its name and what an hour pays. Then log your work on it, and see here what each month comes to."</p>
+        </Show>
+        {hero}
+
+        <details class="add" node_ref=work_form hidden=move || ctx.jobs.with(Vec::is_empty)>
+            <summary>{move || if work_editing.with(Option::is_some) { "Change work" } else { "Log work" }}</summary>
+            <form on:submit=save_work>
+                <label hidden=move || ctx.jobs.with(|jobs| jobs.len() < 2)>"Job"
+                    <select on:change=move |ev| work_job.set(event_target_value(&ev))>
+                        {move || ctx.jobs.get().into_iter().map(|j| {
+                            let id = j.id.clone();
+                            view! { <option value=j.id prop:selected=move || work_job.get() == id>{j.name}</option> }
+                        }).collect_view()}
+                    </select>
+                </label>
+                <label>"Date"<input type="date" bind:value=work_date /></label>
+                <div class="row">
+                    <label class="grow">"From"<input type="time" bind:value=work_from /></label>
+                    <label class="grow">"To"<input type="time" bind:value=work_to /></label>
+                </div>
+                <label>"Break without pay, in minutes"<input bind:value=work_break inputmode="numeric" placeholder="0" /></label>
+                <p role="status">{preview}</p>
+                <p role="status">{move || work_status.get()}</p>
+                <p class="error" role="alert">{move || work_error.get()}</p>
+                <button type="submit" disabled=move || ctx.busy.get()>
+                    {move || if work_editing.with(Option::is_some) { "Save changes" } else { "Add work" }}
+                </button>
+                <button type="button" class="quiet wide" hidden=move || work_editing.with(Option::is_none) on:click=move |_| clear_work()>"Cancel"</button>
+            </form>
+        </details>
+
+        {cards}
+
+        <section hidden=move || ctx.jobs.with(Vec::is_empty)>
+            <h2>"Month by month"</h2>
+            <div class="row">
+                <button type="button" class="quiet" on:click=move |_| year.update(|y| *y -= 1)>{move || format!("‹ {}", year.get() - 1)}</button>
+                <strong>{move || year.get()}</strong>
+                <button type="button" class="quiet" on:click=move |_| year.update(|y| *y += 1)>{move || format!("{} ›", year.get() + 1)}</button>
+            </div>
+            <Show when=move || ctx.jobs.with(|jobs| jobs.iter().any(|j| j.period_day > 1))>
+                <p><small>"Work counts in the month it is paid: in a job paid from the 21st to the 20th, work from the 21st on belongs to the next month."</small></p>
+            </Show>
+            {by_month}
+        </section>
+
+        <details class="card" node_ref=job_form open=ctx.jobs.with_untracked(Vec::is_empty) hidden=move || ctx.jobs_error.with(|e| !e.is_empty())>
+            <summary>{move || if job_editing.with(Option::is_some) { "Change job" } else { "New job" }}</summary>
+            <form on:submit=save_job>
+                <label>"Name"<input bind:value=job_name placeholder="Café, workshop, tutoring…" /></label>
+                <label>"Pay for an hour (kr)"<input bind:value=job_rate inputmode="decimal" placeholder="150,00" /></label>
+                <label>"The pay period starts on day"<input bind:value=job_day inputmode="numeric" placeholder="1" /></label>
+                <p><small>"1 if you are paid by the calendar month. 21 if the period runs from the 21st to the 20th."</small></p>
+                <label class="check">
+                    <input type="checkbox" prop:checked=move || job_sheet.get() on:change=move |_| job_sheet.update(|on| *on = !*on) />
+                    "Monthly timesheet in Excel"
+                </label>
+                <Show when=move || job_sheet.get()>
+                    <p><small>"The job then gets “Save timesheet (Excel)”: the hours form with a line per weekday, filled in from the work you have logged. These three go in its heading."</small></p>
+                    <label>"Name on the sheet"<input bind:value=sheet_name placeholder=me.get_value() /></label>
+                    <label>"Employee number"<input bind:value=sheet_number placeholder="1234" /></label>
+                    <label>"Department"<input bind:value=sheet_dept placeholder="5610" /></label>
+                </Show>
+                <p class="error" role="alert">{move || job_error.get()}</p>
+                <button type="submit" disabled=move || ctx.busy.get()>
+                    {move || if job_editing.with(Option::is_some) { "Save changes" } else { "Add job" }}
+                </button>
+                <button type="button" class="quiet wide" hidden=move || job_editing.with(Option::is_none) on:click=move |_| clear_job()>"Cancel"</button>
+                <button type="button" class="danger wide" hidden=move || job_editing.with(Option::is_none) on:click=delete_job>"Delete this job"</button>
+            </form>
+        </details>
     }
 }
 
@@ -1571,6 +2041,7 @@ fn Profile(ctx: Ctx) -> impl IntoView {
                     go("");
                     ctx.user.set(None);
                     ctx.groups.set(vec![]);
+                    ctx.jobs.set(vec![]);
                 }
                 Err(e) => ctx.error.set(message(e)),
             }

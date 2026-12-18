@@ -7,7 +7,7 @@ Written in Rust ([Leptos](https://leptos.dev)), compiled to WebAssembly, and ins
 ## Set up Supabase (once)
 
 1. Put the project URL and the **publishable** key in `.env` (`SUPABASE_URL`, `SUPABASE_ANON_KEY`). Never the secret key: everything in the app is public.
-2. In the dashboard, open **SQL Editor**, paste `supabase/schema.sql` and run it. Then do the same with `supabase/schema_2_monthly_payments.sql` and `supabase/schema_3_editing_budgets_people.sql`, in that order. (If the app was already set up, run only the files you have not run yet, and do it before publishing the new version: the app will not load without them. The older app keeps working once they are in place.)
+2. In the dashboard, open **SQL Editor**, paste `supabase/schema.sql` and run it. Then do the same with `supabase/schema_2_monthly_payments.sql`, `supabase/schema_3_editing_budgets_people.sql` and `supabase/schema_4_jobs.sql`, in that order. (If the app was already set up, run only the files you have not run yet, and do it before publishing the new version: the app will not load without files 2 and 3, and the Budget page will not work without file 4. The older app keeps working once they are in place.)
 3. In **Authentication → Sign In / Providers → Email**, switch **Confirm email** off. With it on nobody can finish signing up.
 4. For **Forgot password** to work:
    - In **Authentication → URL Configuration**, set **Site URL** to the address the app is published at (for example `https://<user>.github.io/CoinSpender/`) and add the same address under **Redirect URLs**. Without it the link in the email leads nowhere.
@@ -18,12 +18,12 @@ Written in Rust ([Leptos](https://leptos.dev)), compiled to WebAssembly, and ins
 ```sh
 rustup target add wasm32-unknown-unknown   # once
 trunk serve                                # http://127.0.0.1:8080, rebuilds on save
-cargo test                                 # money maths, tax and receipt parsing
+cargo test                                 # money maths, tax, receipt parsing, hours and the timesheet
 ```
 
 [Trunk](https://trunkrs.dev) is the build tool. If `trunk serve` fails with "Access denied", the repo is inside a OneDrive folder and OneDrive is locking the output: move the repo out of OneDrive, or add `--dist <a folder outside OneDrive>`.
 
-The database access rules have their own tests. Run these five files in order on a throwaway Postgres (never on the real project): `supabase/tests/00_local_auth_stub.sql`, `supabase/schema.sql`, `supabase/schema_2_monthly_payments.sql`, `supabase/schema_3_editing_budgets_people.sql`, `supabase/tests/01_access_rules.sql`. Re-run them whenever a schema file changes.
+The database access rules have their own tests. Run these six files in order on a throwaway Postgres (never on the real project): `supabase/tests/00_local_auth_stub.sql`, `supabase/schema.sql`, `supabase/schema_2_monthly_payments.sql`, `supabase/schema_3_editing_budgets_people.sql`, `supabase/schema_4_jobs.sql`, `supabase/tests/01_access_rules.sql`. Re-run them whenever a schema file changes.
 
 ## Put it on a phone
 
@@ -56,7 +56,17 @@ The camera features need the `https://` address; they will not work from a plain
 
 ## The menu
 
-Four entries at the bottom of every screen: **Dashboard** (the overview, with the latest entries at the top), **Add** (pick a space and its expense form opens; with only one space it opens at once), **Skat** and **Profile** (your name, a new password, sign out).
+Five entries at the bottom of every screen: **Dashboard** (the overview, with the latest entries at the top), **Add** (pick a space and its expense form opens, or make a new household or occasion), **Budget**, **Skat** and **Profile** (your name, a new password, sign out).
+
+## Budget
+
+Your jobs, the hours you work on them and what they pay, before tax. Jobs and hours are private to your account: nobody you share a space with sees them.
+
+- **A job** has a name, the pay for an hour, and the day of the month its pay period starts: 1 for calendar months, 21 for a period from the 21st to the 20th.
+- **Log work** with a date, from, to and the unpaid break. A stop before the start means the shift ended the next day. After adding, the form stays filled in, so a month of similar shifts is quick to type.
+- **Month by month.** Work counts in the month it is paid: with a period from the 21st to the 20th, work from 21 November to 20 December is December's pay. The top of the page shows this month's estimate and the last six months.
+- **Each job** lists its work between two dates. They start at the pay period that ends this month (the 21st of last month to the 20th of this one, for such a job); change them by hand or step a period at a time with **Earlier** and **Later**.
+- **Save timesheet (Excel)**, on a job with "Monthly timesheet in Excel" ticked, saves the employer's timesheet form as an .xlsx file filled in with the work between the two dates: name, employee number and department in the heading, then a line per weekday with date, from and to, break and hours. Hours are rounded to quarters per day, as the form asks. Two stretches of work on one day become one line, with the gap between them as break. A period that touches six weeks gets a sixth block of lines. The form is one employer's (its layout, its styles in `src/timesheet_styles.xml` and its footer text in `src/timesheet.rs`); for another form, change those two files.
 
 ## Skat
 
@@ -84,11 +94,13 @@ There is no link to the bank or to Betalingsservice. Betalingsservice has no way
 | `supabase/schema.sql` | Tables, who may see and change what, and the invite functions. |
 | `supabase/schema_2_monthly_payments.sql` | Monthly payments and the function that records them when they fall due. |
 | `supabase/schema_3_editing_budgets_people.sql` | Editing, uneven splits, budgets, MobilePay numbers, and removing or leaving. |
+| `supabase/schema_4_jobs.sql` | Jobs and the work logged on them, visible to their own account only. |
 | `logo.svg`, `icon.png` | The logo. `icon.png` is the same drawing with square corners, for the home screen. |
-| `src/model.rs` | Groups, expenses, splitting, who-pays-whom, currency conversion, search, CSV. Amounts are whole øre, never floats. |
+| `src/model.rs` | Groups, expenses, splitting, who-pays-whom, currency conversion, search, CSV; jobs, hours, pay periods and counting with dates. Amounts are whole øre, never floats. |
+| `src/timesheet.rs`, `src/timesheet_styles.xml` | The monthly timesheet as an Excel file: the sheet's rows, and the zip file an .xlsx is. The styles are the employer's form's own. |
 | `src/scan.rs` | Finds the store, total and date in receipt text; reads the product lookup answer. Add stores to `STORES` here. |
 | `src/tax.rs` | Income tax for a year, the advice on a forskudsopgørelse, and finding the figures in one saved from skat.dk. |
-| `src/main.rs` | The screens: the overview, a group's page, the menu, Skat, the profile, sign-in and joining. |
+| `src/main.rs` | The screens: the overview, a group's page, the menu, Budget, Skat, the profile, sign-in and joining. |
 | `src/glue.js` | The only JavaScript: the Supabase client, the live camera or a photo to text ([Tesseract.js](https://github.com/naptha/tesseract.js), Danish; the photo is first evened out so shadows do not hide the print) and to a barcode number, and PDF to text ([PDF.js](https://mozilla.github.io/pdf.js/)). |
 | `build.rs` | Copies the two Supabase values from `.env` into the app at build time. |
 | `sw.js`, `manifest.json` | Make the app installable. |
